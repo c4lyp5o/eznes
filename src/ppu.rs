@@ -374,8 +374,8 @@ impl Ppu {
                 let palette_base = (((attr >> shift) & 3) << 2) as u64;
                 let fine_y = (bg_v >> 12) & 7;
                 let pattern_addr = bg_table + tile * 16 + fine_y;
-                let lo = fetch_chr(chr, pattern_addr);
-                let hi = fetch_chr(chr, pattern_addr + 8);
+                let lo = chr.read_chr(pattern_addr);
+                let hi = chr.read_chr(pattern_addr + 8);
                 let pixels = SPREAD[lo as usize]
                     | (SPREAD[hi as usize] << 1)
                     | (palette_base * 0x0101_0101_0101_0101);
@@ -436,8 +436,8 @@ impl Ppu {
             } else {
                 sprite_table + tile as u16 * 16 + row as u16
             };
-            let lo = fetch_chr(chr, pattern_addr);
-            let hi = fetch_chr(chr, pattern_addr + 8);
+            let lo = chr.read_chr(pattern_addr);
+            let hi = chr.read_chr(pattern_addr + 8);
             if lo | hi == 0 {
                 continue;
             }
@@ -496,6 +496,36 @@ impl Ppu {
         }
     }
 
+    fn set_a12(&mut self, chr: &mut impl ChrBus, high: bool) {
+        self.last_a12 = high;
+        chr.clock_a12(high);
+    }
+
+    /// A12 as seen by the cartridge during the sprite pattern fetches of dots
+    /// 257-320. The PPU fetches all eight slots every rendered line, using
+    /// tile $FF for empty slots, so MMC3 sees one edge per line even when no
+    /// sprite is on it. Pattern data itself is read when the line is drawn.
+    fn a12_sprite_fetches(&mut self, chr: &mut impl ChrBus) {
+        if self.ppuctrl & 0x20 == 0 {
+            self.set_a12(chr, self.ppuctrl & 0x08 != 0);
+            return;
+        }
+        // 8x16: each slot's table is bit 0 of its tile, for the next line.
+        let next = if self.scanline == 261 { 0 } else { self.scanline as usize + 1 };
+        if !self.sprite_lines.valid || self.sprite_lines.height != 16 {
+            self.sprite_lines.rebuild(&self.oam, 16);
+        }
+        let count = if next < 240 { self.sprite_lines.count[next] as usize } else { 0 };
+        for slot in 0..8 {
+            let tile = if slot < count {
+                self.oam[self.sprite_lines.index[next][slot] as usize * 4 + 1]
+            } else {
+                0xff
+            };
+            self.set_a12(chr, tile & 1 != 0);
+        }
+    }
+
     fn increment_x_from(&self, v: &mut u16) {
         if *v & 0x001f == 31 {
             *v &= !0x001f;
@@ -521,6 +551,7 @@ impl Ppu {
             2..=256 => 256,
             257 => 257,
             d if self.scanline == 261 && d <= 304 => d.max(280) as u32,
+            258..=321 => 321,
             _ => 340,
         };
         if self.dot as u32 + dots <= limit {
@@ -557,6 +588,14 @@ impl Ppu {
                 if self.dot == 257 {
                     self.copy_x();
                 }
+                if self.scanline < 240 || self.scanline == 261 {
+                    if self.dot == 257 {
+                        self.a12_sprite_fetches(chr);
+                    } else if self.dot == 321 {
+                        // Background prefetch of the next line's first tiles.
+                        self.set_a12(chr, self.ppuctrl & 0x10 != 0);
+                    }
+                }
                 if self.scanline == 261 && (280..=304).contains(&self.dot) {
                     self.copy_y();
                 }
@@ -568,6 +607,7 @@ impl Ppu {
                 1..=255 => 256,
                 256 => 257,
                 d if self.scanline == 261 && d < 304 => (d + 1).max(280),
+                d if d < 321 => 321,
                 _ => 341,
             };
             let step = (next - self.dot).min(remaining.min(341) as u16);
@@ -645,11 +685,6 @@ impl Ppu {
     }
 }
 
-/// Pattern fetch with the MMC3 A12 line driven from the fetch address.
-fn fetch_chr(chr: &mut impl ChrBus, addr: u16) -> u8 {
-    chr.clock_a12(addr & 0x1000 != 0);
-    chr.read_chr(addr)
-}
 
 #[cfg(test)]
 mod tests {
@@ -740,6 +775,45 @@ mod tests {
         }
         assert_eq!((a.scanline, a.dot, a.frame, a.status, a.v), (b.scanline, b.dot, b.frame, b.status, b.v));
         assert!(rgb_a == rgb_b);
+    }
+
+    /// Counts A12 rising edges the way MMC3 sees them.
+    struct EdgeCounter {
+        high: bool,
+        rises: u32,
+    }
+    impl ChrBus for EdgeCounter {
+        fn read_chr(&mut self, _addr: u16) -> u8 { 0 }
+        fn write_chr(&mut self, _addr: u16, _value: u8) {}
+        fn clock_a12(&mut self, high: bool) {
+            self.rises += (high && !self.high) as u32;
+            self.high = high;
+        }
+    }
+
+    fn a12_rises_per_frame(ctrl: u8, oam_fill: u8) -> u32 {
+        let mut ppu = Ppu::new();
+        ppu.oam = [oam_fill; 256];
+        ppu.write_ctrl(ctrl);
+        ppu.write_mask(0x18);
+        let mut chr = EdgeCounter { high: false, rises: 0 };
+        let mut rgb = vec![0; WIDTH * HEIGHT * 3];
+        ppu.tick(341 * 262, &mut chr, Mirroring::Vertical, &mut rgb); // warm up
+        chr.rises = 0;
+        ppu.tick(341 * 262, &mut chr, Mirroring::Vertical, &mut rgb);
+        chr.rises
+    }
+
+    #[test]
+    fn mmc3_sees_one_a12_edge_per_rendered_line_without_sprites() {
+        // BG $0000, sprites $1000, no sprite on any line (Y = $FF).
+        assert_eq!(a12_rises_per_frame(0x08, 0xff), 241);
+        // BG $1000, sprites $0000: the edge comes from the dot-321 prefetch.
+        assert_eq!(a12_rises_per_frame(0x10, 0xff), 241);
+        // 8x16 sprites, BG $0000: empty slots fetch tile $FF from $1000.
+        assert_eq!(a12_rises_per_frame(0x20, 0xff), 241);
+        // Both tables at $0000: no edges at all.
+        assert_eq!(a12_rises_per_frame(0x00, 0xff), 0);
     }
 
     #[test]

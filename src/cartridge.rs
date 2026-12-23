@@ -447,18 +447,13 @@ impl Cartridge {
         if self.mapper != 4 {
             return;
         }
-        // Fast path: no pending reload and no rising edge only tracks the line.
-        if !self.mmc3_irq_reload && !(high && !self.mmc3_a12_high) {
-            self.mmc3_a12_high = high;
-            return;
-        }
-        if self.mmc3_irq_reload {
-            self.mmc3_irq_counter = self.mmc3_irq_latch;
-            self.mmc3_irq_reload = false;
-        }
+        // The scanline counter clocks on a rising edge of PPU A12. A pending
+        // reload (or a zero counter) reloads from the latch instead of
+        // decrementing; the IRQ is raised when the counter is then zero.
         if high && !self.mmc3_a12_high {
-            if self.mmc3_irq_counter == 0 {
+            if self.mmc3_irq_counter == 0 || self.mmc3_irq_reload {
                 self.mmc3_irq_counter = self.mmc3_irq_latch;
+                self.mmc3_irq_reload = false;
             } else {
                 self.mmc3_irq_counter -= 1;
             }
@@ -723,7 +718,12 @@ mod tests {
         cart.write_prg(0xc001, 0); // reload
         cart.write_prg(0xe001, 1); // enable
         assert!(!cart.irq_pending());
-        cart.clock_a12(true);  // rising edge: reload -> counter 1, decrement to 0
+        cart.clock_a12(true); // rising edge: reload -> counter 1, no IRQ yet
+        assert!(!cart.irq_pending());
+        cart.clock_a12(true); // still high: not an edge
+        assert!(!cart.irq_pending());
+        cart.clock_a12(false);
+        cart.clock_a12(true); // next edge: 1 -> 0, IRQ
         assert!(cart.irq_pending());
     }
 
