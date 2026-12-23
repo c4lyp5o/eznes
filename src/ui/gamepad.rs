@@ -27,6 +27,7 @@ impl Default for Gamepads {
 }
 
 /// A stick axis as two directions: past half-way from the centre.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 fn stick(value: i32, min: i32, max: i32, neg: u16, pos: u16) -> u16 {
     if max <= min {
         return 0;
@@ -277,14 +278,14 @@ mod imp {
                 self.probe_at = Some(Instant::now());
             }
             let mut out = 0;
-            for slot in 0..4 {
-                if !self.connected[slot] && !probe {
+            for (slot, connected) in self.connected.iter_mut().enumerate() {
+                if !*connected && !probe {
                     continue;
                 }
                 let mut s = XInputState::default();
                 // SAFETY: XInputGetState fills one XINPUT_STATE.
                 let ok = unsafe { get(slot as u32, &mut s) } == 0;
-                self.connected[slot] = ok;
+                *connected = ok;
                 if ok {
                     out |= from_xinput(s.buttons, s.lx, s.ly);
                 }
