@@ -181,6 +181,8 @@ pub struct Browser {
     pub dir: PathBuf,
     entries: Vec<(String, bool)>,
     pub menu: Menu,
+    /// File extensions shown (lower case); empty shows every file.
+    extensions: Vec<&'static str>,
 }
 
 /// What the browser did.
@@ -197,9 +199,24 @@ impl Browser {
             dir: dir.to_path_buf(),
             entries: Vec::new(),
             menu: Menu::new(title, Vec::new()),
+            extensions: Vec::new(),
         };
         b.refresh();
         b
+    }
+
+    /// Show only files with these extensions (and folders).
+    pub fn only(mut self, extensions: &[&'static str]) -> Self {
+        self.extensions = extensions.to_vec();
+        self.refresh();
+        self
+    }
+
+    fn shows(&self, name: &str) -> bool {
+        self.extensions.is_empty()
+            || Path::new(name)
+                .extension()
+                .is_some_and(|e| self.extensions.iter().any(|x| e.eq_ignore_ascii_case(x)))
     }
 
     fn refresh(&mut self) {
@@ -213,7 +230,8 @@ impl Browser {
                 }
                 match e.file_type() {
                     Ok(t) if t.is_dir() => dirs.push(name),
-                    Ok(_) => files.push(name),
+                    Ok(_) if self.shows(&name) => files.push(name),
+                    Ok(_) => {}
                     Err(_) => {}
                 }
             }
@@ -356,6 +374,8 @@ mod tests {
         );
         b.menu.selected = 3;
         assert_eq!(b.key(UiKey::Enter), Pick::File(root.join("b.iso")));
+        let b = Browser::new("pick", &root).only(&["iso"]);
+        assert_eq!(b.menu.items, vec!["../", "sub/", "b.iso"]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

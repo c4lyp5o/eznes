@@ -17,6 +17,9 @@
 - Mappers 7 (AxROM), 9 (MMC2), 10 (MMC4), 11 (Color Dreams), 34 (BNROM,
   NINA-001), 66 (GxROM) and 71 (Camerica).
 - Zipped ROMs load directly, from the browser and `--rom`.
+- Launcher: the last five games are one press away; choosing a file in
+  the browser starts it; the browser lists only folders, `.nes` and
+  `.zip`; a file that will not load leaves the previous game chosen.
 - NES 2.0 headers load; old dumps with junk in header bytes 12-15
   ("DiskDude!") get the right mapper.
 - Every unofficial 6502 opcode. A game that used one used to stop the

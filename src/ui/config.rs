@@ -20,7 +20,12 @@ pub struct Config {
     pub fps_cap: u32,
     /// How the picture is upscaled.
     pub filter: crate::video::Filter,
+    /// Games booted lately, newest first (at most [`RECENT`]).
+    pub recent: Vec<PathBuf>,
 }
+
+/// How many recent games are remembered.
+pub const RECENT: usize = 5;
 
 /// The caps the pause menu cycles through, in order.
 pub const FPS_CAPS: [u32; 5] = [60, 120, 240, 0, 30];
@@ -50,6 +55,7 @@ impl Default for Config {
             sound: true,
             fps_cap: 60,
             filter: crate::video::Filter::Nearest,
+            recent: Vec::new(),
         }
     }
 }
@@ -125,6 +131,14 @@ impl Config {
                         c.filter = f;
                     }
                 }
+                "recent" => {
+                    if let Some(p) = path()
+                        && c.recent.len() < RECENT
+                        && !c.recent.contains(&p)
+                    {
+                        c.recent.push(p);
+                    }
+                }
                 _ => {}
             }
         }
@@ -137,7 +151,7 @@ impl Config {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default()
         };
-        format!(
+        let mut text = format!(
             "# eznes UI settings\nrom={}\nlast_dir={}\nscale={}\nstatus={}\n\
              sound={}\nframe_cap={}\nfilter={}\n",
             p(&self.rom),
@@ -147,7 +161,18 @@ impl Config {
             u8::from(self.sound),
             self.fps_cap,
             self.filter.name()
-        )
+        );
+        for r in &self.recent {
+            text.push_str(&format!("recent={}\n", r.display()));
+        }
+        text
+    }
+
+    /// Put `rom` at the front of the recent list.
+    pub fn remember(&mut self, rom: &Path) {
+        self.recent.retain(|r| r != rom);
+        self.recent.insert(0, rom.to_path_buf());
+        self.recent.truncate(RECENT);
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -225,6 +250,7 @@ mod tests {
             sound: false,
             fps_cap: 0,
             filter: crate::video::Filter::Fsr,
+            recent: vec!["/g/game.nes".into(), "/g/other.nes".into()],
         };
         assert_eq!(Config::parse(&c.serialize()), c);
         let d = Config::parse("scale=3\nnonsense\nfoo=bar\nstatus=1");
@@ -246,6 +272,17 @@ mod tests {
         }
         assert_eq!(seen, FPS_CAPS);
         assert_eq!(c.fps_cap, 60);
+    }
+
+    #[test]
+    fn recent_games_keep_order_and_limit() {
+        let mut c = Config::default();
+        for name in ["a", "b", "c", "a", "d", "e", "f"] {
+            c.remember(Path::new(name));
+        }
+        let names: Vec<_> = c.recent.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["f", "e", "d", "a", "c"]);
+        assert_eq!(Config::parse(&c.serialize()).recent, c.recent);
     }
 
     #[test]

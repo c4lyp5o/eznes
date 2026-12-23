@@ -64,6 +64,8 @@ struct App {
     machine: Option<Machine>,
     sound: Option<Sound>,
     launcher: Menu,
+    /// The launcher items' actions.
+    launch: Vec<Launch>,
     pause: Menu,
     slots: Menu,
     toast: Option<(String, Instant)>,
@@ -168,6 +170,19 @@ fn cap_label(cap: u32) -> String {
     }
 }
 
+/// What each launcher item does, in menu order.
+#[derive(Clone, Debug)]
+enum Launch {
+    Boot,
+    Browse,
+    Recent(PathBuf),
+    LoadState,
+    Scale,
+    Picture,
+    Controls,
+    Quit,
+}
+
 fn name_of(p: &Option<PathBuf>) -> String {
     p.as_ref()
         .and_then(|p| p.file_name())
@@ -186,6 +201,7 @@ impl App {
             machine: None,
             sound: None,
             launcher: Menu::new("eznes", Vec::new()),
+            launch: Vec::new(),
             pause: Menu::new("Paused", Vec::new()),
             slots: Menu::new("", Vec::new()),
             toast: None,
@@ -232,20 +248,29 @@ impl App {
     }
 
     fn refresh_launcher(&mut self) {
-        let ready = self.cfg.rom.is_some();
-        self.launcher.set_items(vec![
-            if ready {
-                "Boot ROM".into()
-            } else {
-                "Boot ROM (choose a ROM first)".into()
+        let mut items: Vec<(String, Launch)> = vec![
+            match &self.cfg.rom {
+                Some(_) => (format!("Play {}", name_of(&self.cfg.rom)), Launch::Boot),
+                None => ("Choose a game...".into(), Launch::Browse),
             },
-            format!("ROM:   {}", name_of(&self.cfg.rom)),
-            "Load state...".into(),
-            format!("Window scale: {}x", self.cfg.scale),
-            format!("Picture: {}", self.cfg.filter.label()),
-            "Controls".into(),
-            "Quit".into(),
+            ("Browse for a game...".into(), Launch::Browse),
+        ];
+        if self.cfg.rom.is_none() {
+            items.pop();
+        }
+        for r in self.cfg.recent.iter().filter(|r| Some(*r) != self.cfg.rom.as_ref()).take(4) {
+            items.push((format!("  {}", name_of(&Some(r.clone()))), Launch::Recent(r.clone())));
+        }
+        items.extend([
+            ("Load state...".into(), Launch::LoadState),
+            (format!("Window scale: {}x", self.cfg.scale), Launch::Scale),
+            (format!("Picture: {}", self.cfg.filter.label()), Launch::Picture),
+            ("Controls".into(), Launch::Controls),
+            ("Quit".into(), Launch::Quit),
         ]);
+        let (labels, actions) = items.into_iter().unzip();
+        self.launcher.set_items(labels);
+        self.launch = actions;
     }
 
     fn refresh_pause(&mut self) {
@@ -375,6 +400,11 @@ impl App {
                 self.screen = Screen::Running;
                 self.rate_at = Instant::now();
                 self.rate_frames = 0;
+                if let Some(rom) = self.cfg.rom.clone() {
+                    self.cfg.remember(&rom);
+                    let _ = self.cfg.save();
+                    self.refresh_launcher();
+                }
                 self.toast("Booting... (Esc opens the menu)");
             }
             Err(e) => self.toast(e),
@@ -582,15 +612,22 @@ impl App {
     }
 
     fn launcher_action(&mut self, i: usize) {
-        match i {
-            0 => {
-                if self.cfg.rom.is_some() {
+        let Some(action) = self.launch.get(i).cloned() else { return };
+        match action {
+            Launch::Boot => self.boot(),
+            Launch::Recent(path) => {
+                if path.is_file() {
+                    self.cfg.last_dir = path.parent().map(Path::to_path_buf);
+                    self.cfg.rom = Some(path);
                     self.boot();
                 } else {
-                    self.toast("Choose a ROM first");
+                    self.cfg.recent.retain(|r| *r != path);
+                    let _ = self.cfg.save();
+                    self.refresh_launcher();
+                    self.toast("That game is no longer there");
                 }
             }
-            1 => {
+            Launch::Browse => {
                 let start = self
                     .cfg
                     .last_dir
@@ -598,20 +635,21 @@ impl App {
                     .filter(|d| d.is_dir())
                     .or_else(std::env::home_dir)
                     .unwrap_or_else(|| PathBuf::from("/"));
-                self.screen = Screen::Browse(Box::new(Browser::new("ROM image", &start)));
+                let browser = Browser::new("Choose a game (.nes or .zip)", &start).only(&["nes", "zip"]);
+                self.screen = Screen::Browse(Box::new(browser));
             }
-            2 => self.refresh_slots(false),
-            3 => {
+            Launch::LoadState => self.refresh_slots(false),
+            Launch::Scale => {
                 let s = self.next_scale();
                 self.set_scale(s);
                 self.refresh_launcher();
             }
-            4 => {
+            Launch::Picture => {
                 self.next_filter();
                 self.refresh_launcher();
             }
-            5 => self.screen = Screen::Help,
-            _ => self.quit = true,
+            Launch::Controls => self.screen = Screen::Help,
+            Launch::Quit => self.quit = true,
         }
     }
 
@@ -700,12 +738,19 @@ impl App {
             .map_err(|e| format!("present: {e}"))
     }
 
+    /// A file chosen in the browser: play it. If it will not load, the
+    /// previous game stays chosen and the toast says why.
     fn picked(&mut self, path: PathBuf) {
         self.cfg.last_dir = path.parent().map(Path::to_path_buf);
-        self.cfg.rom = Some(path);
+        let before = self.cfg.rom.replace(path);
+        self.screen = Screen::Launcher;
+        self.boot();
+        if !matches!(self.screen, Screen::Running) {
+            self.cfg.rom = before;
+        }
         let _ = self.cfg.save();
         self.refresh_launcher();
-        self.screen = Screen::Launcher;
+        self.launcher.selected = 0;
     }
 
     fn frame(&mut self) -> Result<(), String> {
@@ -764,9 +809,13 @@ impl App {
                 }
                 match pick {
                     Pick::File(p) => {
+                        // Boots the game, or stays on the launcher with
+                        // the reason if it cannot.
                         self.picked(p);
-                        self.draw_launcher();
-                        Screen::Launcher
+                        if matches!(self.screen, Screen::Launcher) {
+                            self.draw_launcher();
+                        }
+                        std::mem::replace(&mut self.screen, Screen::Launcher)
                     }
                     Pick::Cancel => {
                         self.draw_launcher();
