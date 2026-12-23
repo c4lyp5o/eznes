@@ -49,11 +49,14 @@ fn run() -> Result<(), String> {
         eznes::present::run_window(&mut machine, options.frames, options.scale, fps, options.filter)?;
     } else {
         let mut pacer = eznes::pace::Pacer::new(options.fps.unwrap_or(0.0));
+        // Only the last frame is looked at.
+        machine.rgb_each_frame = false;
         for _ in 0..options.frames {
             pacer.wait();
             machine.step_frame();
             pacer.ran(1);
         }
+        machine.refresh_rgb();
         if options.frames > 0
             && let Some(path) = &options.dump {
                 eznes::frame::write_scaled_png(path, &machine.frame_rgb, options.filter, options.dump_scale)?;

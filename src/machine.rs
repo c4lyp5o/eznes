@@ -31,7 +31,14 @@ pub struct Machine {
     pub controllers: [u8; 2],
     pub controller_shift: [u8; 2],
     pub controller_strobe: bool,
+    /// The last finished frame as RGB8. Filled at the end of each frame
+    /// unless `rgb_each_frame` is off, then by `refresh_rgb`.
     pub frame_rgb: Vec<u8>,
+    /// Fill `frame_rgb` after every frame (the default). A front end that
+    /// shows only some frames turns this off and calls `refresh_rgb`.
+    pub rgb_each_frame: bool,
+    /// The picture as the PPU draws it: one colour index per pixel.
+    frame_indexed: Vec<u8>,
     pub frames_run: u64,
     dma_page: Option<u8>,
     dma_offset: u8,
@@ -60,6 +67,8 @@ impl Machine {
             controller_shift: [0; 2],
             controller_strobe: false,
             frame_rgb: vec![0; WIDTH * HEIGHT * 3],
+            rgb_each_frame: true,
+            frame_indexed: vec![0x0f; WIDTH * HEIGHT],
             frames_run: 0,
             dma_page: None,
             dma_offset: 0,
@@ -92,6 +101,7 @@ impl Machine {
         self.dma_wait = false;
         self.mirroring = self.cart.mirroring;
         self.frame_rgb.fill(0);
+        self.frame_indexed.fill(0x0f);
         self.frames_run = 0;
     }
 
@@ -190,7 +200,7 @@ impl Machine {
     fn catch_up_ppu(&mut self) {
         let target = self.bus_cycles * 3;
         if target > self.ppu_dots_run {
-            self.ppu.tick(target - self.ppu_dots_run, &mut self.cart, self.mirroring, &mut self.frame_rgb);
+            self.ppu.tick(target - self.ppu_dots_run, &mut self.cart, self.mirroring, &mut self.frame_indexed);
             self.ppu_dots_run = target;
         }
     }
@@ -241,7 +251,7 @@ impl Machine {
         let dots = (cycles * 3).saturating_sub(self.ppu_dots_run);
         self.ppu_dots_run = 0;
         self.bus_cycles = 0;
-        self.ppu.tick(dots, &mut self.cart, self.mirroring, &mut self.frame_rgb);
+        self.ppu.tick(dots, &mut self.cart, self.mirroring, &mut self.frame_indexed);
         if self.ppu.nmi_pending {
             if self.ppu.nmi_delay {
                 // Raised by the instruction's last cycle (a $2000 write):
@@ -291,7 +301,7 @@ impl Machine {
     }
 
     /// Run until the PPU has completed at least one frame. The picture is
-    /// left in `frame_rgb`; nothing is copied.
+    /// left in `frame_rgb` (if `rgb_each_frame`); nothing is copied.
     pub fn step_frame(&mut self) {
         let start_frame = self.ppu.frame;
         let mut guard = 0u64;
@@ -302,12 +312,23 @@ impl Machine {
         }
         self.cpu = cpu;
         self.frames_run += 1;
+        if self.rgb_each_frame {
+            self.refresh_rgb();
+        }
+    }
+
+    /// Fill `frame_rgb` from the picture the PPU drew.
+    pub fn refresh_rgb(&mut self) {
+        crate::ppu::indexed_to_rgb(&self.frame_indexed, &mut self.frame_rgb);
     }
 
     /// Run until the PPU has completed at least one frame and return a copy
     /// of it.
     pub fn run_frame(&mut self) -> Frame {
         self.step_frame();
+        if !self.rgb_each_frame {
+            self.refresh_rgb();
+        }
         Frame {
             rgb: self.frame_rgb.clone(),
             number: self.ppu.frame,
@@ -358,7 +379,7 @@ impl Machine {
         w.u64(self.sample_clock.to_bits());
         self.cart.save(&mut w);
         if with_frame {
-            w.bytes(&self.frame_rgb);
+            w.bytes(&self.frame_indexed);
         }
         w.bytes
     }
@@ -398,8 +419,14 @@ impl Machine {
         };
         self.sample_clock = f64::from_bits(r.u64()?);
         self.cart.load(&mut r, with_dmc)?;
-        if !snapshot {
+        if snapshot {
+        } else if with_dmc {
+            self.frame_indexed.copy_from_slice(r.bytes(WIDTH * HEIGHT)?);
+            self.refresh_rgb();
+        } else {
+            // Format 2 kept the picture as RGB.
             self.frame_rgb.copy_from_slice(r.bytes(WIDTH * HEIGHT * 3)?);
+            crate::ppu::rgb_to_indexed(&self.frame_rgb, &mut self.frame_indexed);
         }
         r.finish()
     }

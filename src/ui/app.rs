@@ -354,6 +354,8 @@ impl App {
         }
         let mut m = Machine::new(cart);
         m.apu.capture = self.sound.is_some();
+        // Several frames may run per window tick; only the last is shown.
+        m.rgb_each_frame = false;
         Ok(m)
     }
 
@@ -529,6 +531,7 @@ impl App {
             }
         }
         // Only the last frame of the slice is shown.
+        m.refresh_rgb();
         self.frame = Framebuffer::from_rgb8(&m.frame_rgb, NES_W, NES_H);
         self.frame_gen += 1;
         if let Some(sound) = &self.sound {

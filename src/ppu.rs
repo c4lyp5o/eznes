@@ -44,6 +44,22 @@ const PALETTE_RGB: [[u8; 3]; 64] = {
     out
 };
 
+/// Colour indices (as the PPU renders them) to RGB8, three bytes each.
+pub fn indexed_to_rgb(indexed: &[u8], rgb: &mut [u8]) {
+    for (px, &i) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(indexed) {
+        *px = PALETTE_RGB[(i & 0x3f) as usize];
+    }
+}
+
+/// RGB8 back to colour indices (for pictures saved as RGB). Colours the
+/// palette repeats come back as the first index that has them, which
+/// shows the same.
+pub fn rgb_to_indexed(rgb: &[u8], indexed: &mut [u8]) {
+    for (i, px) in indexed.iter_mut().zip(rgb.as_chunks::<3>().0) {
+        *i = PALETTE_RGB.iter().position(|c| c == px).unwrap_or(0x0f) as u8;
+    }
+}
+
 /// Spreads a pattern byte into eight bytes, leftmost pixel (bit 7) first:
 /// byte `i` of `SPREAD[b]` (little-endian) is bit `7 - i` of `b`.
 const SPREAD: [u64; 256] = {
@@ -376,13 +392,11 @@ impl Ppu {
         self.v = (self.v & !0x7be0) | (self.t & 0x7be0);
     }
 
-    #[inline]
-    fn palette_rgb(&self, index: usize) -> [u8; 3] {
-        PALETTE_RGB[index & 0x3f]
-    }
-
-    fn render_scanline(&mut self, y: usize, chr: &mut impl ChrBus, mirroring: Mirroring, rgb: &mut [u8]) {
-        let row = &mut rgb[y * WIDTH * 3..(y + 1) * WIDTH * 3];
+    /// Draw line `y` into `out`: one NES colour index (0-63, the
+    /// palette and greyscale already applied) per pixel, `WIDTH` per line.
+    /// [`indexed_to_rgb`] turns a frame of them into RGB.
+    fn render_scanline(&mut self, y: usize, chr: &mut impl ChrBus, mirroring: Mirroring, out: &mut [u8]) {
+        let row = &mut out[y * WIDTH..(y + 1) * WIDTH];
 
         if !self.rendering_enabled() {
             let index = if (self.v & 0x3fff) >= 0x3f00 {
@@ -390,10 +404,7 @@ impl Ppu {
             } else {
                 0
             };
-            let c = self.palette_rgb(self.palette[index] as usize);
-            for px in row.as_chunks_mut::<3>().0 {
-                px.copy_from_slice(&c);
-            }
+            row.fill(self.palette[index] & 0x3f);
             return;
         }
 
@@ -531,28 +542,15 @@ impl Ppu {
             }
         }
 
-        // This scanline's 32 palette entries as RGB, greyscale applied.
+        // This scanline's 32 palette entries, greyscale applied.
         let grey_mask = if self.ppumask & 1 != 0 { 0x30 } else { 0x3f };
-        let mut lut = [0u64; 32];
-        for (entry, &p) in lut.iter_mut().zip(self.palette.iter()) {
-            let [r, g, b] = PALETTE_RGB[(p & grey_mask) as usize];
-            *entry = r as u64 | (g as u64) << 8 | (b as u64) << 16;
-        }
+        let lut: [u8; 32] = std::array::from_fn(|i| self.palette[i] & grey_mask);
 
         // `bg_line` is 0 wherever the background is not shown, and
         // `sprite_line` only holds pixels that pass the left-column rule.
-        let mut line = [0u8; WIDTH];
-        for ((out, &bg), &sp) in line.iter_mut().zip(&bg_line).zip(&sprite_line) {
+        for ((out, &bg), &sp) in row.iter_mut().zip(&bg_line).zip(&sprite_line) {
             let use_sprite = sp != 0 && (bg == 0 || sp & BEHIND == 0);
-            *out = if use_sprite { sp & 0x1f } else { bg };
-        }
-        for (dst, idx) in row.as_chunks_mut::<12>().0.iter_mut().zip(line.as_chunks::<4>().0) {
-            // Four RGB pixels = 12 bytes, written as one u64 and one u32.
-            let [a, b, c, d] = [lut[idx[0] as usize], lut[idx[1] as usize], lut[idx[2] as usize], lut[idx[3] as usize]];
-            let lo = a | (b << 24) | (c << 48);
-            let hi = ((c >> 16) | (d << 8)) as u32;
-            dst[..8].copy_from_slice(&lo.to_le_bytes());
-            dst[8..].copy_from_slice(&hi.to_le_bytes());
+            *out = lut[(if use_sprite { sp & 0x1f } else { bg }) as usize];
         }
     }
 
@@ -595,12 +593,13 @@ impl Ppu {
         }
     }
 
-    /// Advance the PPU by `dots` PPU cycles. `rgb` is the render target.
+    /// Advance the PPU by `dots` PPU cycles. `out` is the render target,
+    /// `WIDTH * HEIGHT` colour indices (see `render_scanline`).
     ///
     /// Only a few dots per scanline do anything, so the loop handles the
     /// current dot and then jumps straight to the next dot with an event.
     #[inline(always)]
-    pub fn tick(&mut self, dots: u32, chr: &mut impl ChrBus, mirroring: Mirroring, rgb: &mut [u8]) {
+    pub fn tick(&mut self, dots: u32, chr: &mut impl ChrBus, mirroring: Mirroring, out: &mut [u8]) {
         // First dot at or after the current one that has an event (dot 0 is
         // one only on visible lines, but treating it as one is harmless).
         // The line wraps when `dot` reaches 341, so 340 is the last dot that
@@ -621,15 +620,15 @@ impl Ppu {
             self.dot += dots as u16;
             return;
         }
-        self.tick_events(dots, chr, mirroring, rgb);
+        self.tick_events(dots, chr, mirroring, out);
     }
 
     #[inline(never)]
-    fn tick_events(&mut self, dots: u32, chr: &mut impl ChrBus, mirroring: Mirroring, rgb: &mut [u8]) {
+    fn tick_events(&mut self, dots: u32, chr: &mut impl ChrBus, mirroring: Mirroring, out: &mut [u8]) {
         let mut remaining = dots;
         while remaining > 0 {
             if self.scanline < 240 && self.dot == 0 {
-                self.render_scanline(self.scanline as usize, chr, mirroring, rgb);
+                self.render_scanline(self.scanline as usize, chr, mirroring, out);
             } else if self.scanline == 240 && self.dot == 0 && self.rendering_enabled() {
                 // Line 240 is evaluated (during 239) though never drawn.
                 let size = if self.ppuctrl & 0x20 != 0 { 16 } else { 8 };
@@ -815,7 +814,7 @@ mod tests {
         let mut ppu = Ppu::new();
         ppu.write_ctrl(0x80);
         let mut chr = FakeChr([0; 0x2000]);
-        let mut rgb = vec![0; WIDTH * HEIGHT * 3];
+        let mut rgb = vec![0; WIDTH * HEIGHT];
         // Advance to scanline 241, dot 1.
         ppu.tick(241 * 341 + 2, &mut chr, Mirroring::Horizontal, &mut rgb);
         assert_eq!(ppu.scanline, 241);
@@ -850,8 +849,8 @@ mod tests {
 
         let mut a = base.clone();
         let mut b = base;
-        let mut rgb_a = vec![0; WIDTH * HEIGHT * 3];
-        let mut rgb_b = vec![0; WIDTH * HEIGHT * 3];
+        let mut rgb_a = vec![0; WIDTH * HEIGHT];
+        let mut rgb_b = vec![0; WIDTH * HEIGHT];
         let total = 341 * 262 * 2 + 1234;
         let mut done = 0;
         let mut step = 0;
@@ -888,7 +887,7 @@ mod tests {
         ppu.write_ctrl(ctrl);
         ppu.write_mask(0x18);
         let mut chr = EdgeCounter { high: false, rises: 0 };
-        let mut rgb = vec![0; WIDTH * HEIGHT * 3];
+        let mut rgb = vec![0; WIDTH * HEIGHT];
         ppu.tick(341 * 262, &mut chr, Mirroring::Vertical, &mut rgb); // warm up
         chr.rises = 0;
         ppu.tick(341 * 262, &mut chr, Mirroring::Vertical, &mut rgb);
@@ -912,9 +911,14 @@ mod tests {
         let mut ppu = Ppu::new();
         ppu.palette[0] = 0x0f;
         let mut chr = FakeChr([0; 0x2000]);
-        let mut rgb = vec![0; WIDTH * HEIGHT * 3];
+        let mut rgb = vec![0; WIDTH * HEIGHT];
         ppu.tick(1, &mut chr, Mirroring::Horizontal, &mut rgb);
-        assert_eq!(&rgb[0..3], &Ppu::new().palette_rgb(0x0f));
-        assert_eq!(&rgb[0..3], &[0, 0, 0]);
+        assert_eq!(rgb[0], 0x0f);
+        let mut px = [1u8; 3];
+        indexed_to_rgb(&rgb[..1], &mut px);
+        assert_eq!(px, [0, 0, 0]);
+        let mut back = [0u8; 1];
+        rgb_to_indexed(&px, &mut back);
+        assert_eq!(PALETTE_RGB[back[0] as usize], [0, 0, 0]);
     }
 }

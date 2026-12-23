@@ -64,7 +64,12 @@
 
 ### Compatibility
 
-- Save states are format 3. Format 2 states load (the DMC starts silent).
+- Save states are format 3, which stores the picture as colour indices:
+  about 75 KB instead of 200 KB. Format 2 states load (the DMC starts
+  silent).
+- Library: `Machine::frame_rgb` is still filled after every frame by
+  default; `rgb_each_frame = false` plus `refresh_rgb()` lets a front end
+  skip frames it does not show.
 
 ## 0.1.0
 
