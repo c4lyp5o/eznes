@@ -32,6 +32,28 @@ const UNUSED: u8 = 0x20;
 const OVERFLOW: u8 = 0x40;
 const NEGATIVE: u8 = 0x80;
 
+/// Base cycle count of each opcode (NMOS 6502). Page-crossing reads and
+/// taken branches add their extra cycles on top.
+#[rustfmt::skip]
+const CYCLES: [u8; 256] = [
+    7, 6, 2, 8, 3, 3, 5, 5, 3, 2, 2, 2, 4, 4, 6, 6, // 0x00
+    2, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, // 0x10
+    6, 6, 2, 8, 3, 3, 5, 5, 4, 2, 2, 2, 4, 4, 6, 6, // 0x20
+    2, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, // 0x30
+    6, 6, 2, 8, 3, 3, 5, 5, 3, 2, 2, 2, 3, 4, 6, 6, // 0x40
+    2, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, // 0x50
+    6, 6, 2, 8, 3, 3, 5, 5, 4, 2, 2, 2, 5, 4, 6, 6, // 0x60
+    2, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, // 0x70
+    2, 6, 2, 6, 3, 3, 3, 3, 2, 2, 2, 2, 4, 4, 4, 4, // 0x80
+    2, 6, 2, 6, 4, 4, 4, 4, 2, 5, 2, 5, 5, 5, 5, 5, // 0x90
+    2, 6, 2, 6, 3, 3, 3, 3, 2, 2, 2, 2, 4, 4, 4, 4, // 0xa0
+    2, 5, 2, 5, 4, 4, 4, 4, 2, 4, 2, 4, 4, 4, 4, 4, // 0xb0
+    2, 6, 2, 8, 3, 3, 5, 5, 2, 2, 2, 2, 4, 4, 6, 6, // 0xc0
+    2, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, // 0xd0
+    2, 6, 2, 8, 3, 3, 5, 5, 2, 2, 2, 2, 4, 4, 6, 6, // 0xe0
+    2, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7, // 0xf0
+];
+
 impl Cpu {
     pub fn new() -> Self {
         Self {
@@ -235,8 +257,8 @@ impl Cpu {
                 4
             }
             NopAbsX => {
-                self.pc = self.pc.wrapping_add(2);
-                4
+                let (_, crossed) = self.addr_abx(bus);
+                4 + crossed as u8
             }
             NopZp => {
                 self.pc = self.pc.wrapping_add(1);
@@ -260,7 +282,7 @@ impl Cpu {
                 };
                 self.a = v;
                 self.set_nz(v);
-                2 + extra
+                CYCLES[opcode as usize] + extra
             }
             Ldx => {
                 let (v, extra) = match opcode {
@@ -273,7 +295,7 @@ impl Cpu {
                 };
                 self.x = v;
                 self.set_nz(v);
-                2 + extra
+                CYCLES[opcode as usize] + extra
             }
             Ldy => {
                 let (v, extra) = match opcode {
@@ -286,7 +308,7 @@ impl Cpu {
                 };
                 self.y = v;
                 self.set_nz(v);
-                2 + extra
+                CYCLES[opcode as usize] + extra
             }
             Sta => {
                 match opcode {
@@ -299,8 +321,8 @@ impl Cpu {
                     0x91 => { let a = self.addr_indy(bus).0; bus.write(a, self.a); }
                     _ => unreachable!(),
                 }
-                // Stores take a fixed cycle count; indexed stores add a cycle.
-                3 + matches!(opcode, 0x9d | 0x99 | 0x91) as u8
+                // Stores always take the indexed worst case; no page-cross extra.
+                CYCLES[opcode as usize]
             }
             Stx => {
                 match opcode {
@@ -309,7 +331,7 @@ impl Cpu {
                     0x8e => { let a = self.addr_abs(bus); bus.write(a, self.x); }
                     _ => unreachable!(),
                 }
-                3
+                CYCLES[opcode as usize]
             }
             Sty => {
                 match opcode {
@@ -318,7 +340,7 @@ impl Cpu {
                     0x8c => { let a = self.addr_abs(bus); bus.write(a, self.y); }
                     _ => unreachable!(),
                 }
-                3
+                CYCLES[opcode as usize]
             }
             Adc => {
                 let (v, extra) = match opcode {
@@ -333,7 +355,7 @@ impl Cpu {
                     _ => unreachable!(),
                 };
                 self.adc(v);
-                2 + extra
+                CYCLES[opcode as usize] + extra
             }
             Sbc => {
                 let (v, extra) = match opcode {
@@ -348,30 +370,30 @@ impl Cpu {
                     _ => unreachable!(),
                 };
                 self.sbc(v);
-                2 + extra
+                CYCLES[opcode as usize] + extra
             }
             And => {
                 let (v, extra) = self.read_group(opcode, bus);
                 self.a &= v;
                 self.set_nz(self.a);
-                2 + extra
+                CYCLES[opcode as usize] + extra
             }
             Ora => {
                 let (v, extra) = self.read_group(opcode, bus);
                 self.a |= v;
                 self.set_nz(self.a);
-                2 + extra
+                CYCLES[opcode as usize] + extra
             }
             Eor => {
                 let (v, extra) = self.read_group(opcode, bus);
                 self.a ^= v;
                 self.set_nz(self.a);
-                2 + extra
+                CYCLES[opcode as usize] + extra
             }
             Cmp => {
                 let (v, extra) = self.read_group(opcode, bus);
                 self.compare(self.a, v);
-                2 + extra
+                CYCLES[opcode as usize] + extra
             }
             Cpx => {
                 let (v, extra) = match opcode {
@@ -381,7 +403,7 @@ impl Cpu {
                     _ => unreachable!(),
                 };
                 self.compare(self.x, v);
-                2 + extra
+                CYCLES[opcode as usize] + extra
             }
             Cpy => {
                 let (v, extra) = match opcode {
@@ -391,7 +413,7 @@ impl Cpu {
                     _ => unreachable!(),
                 };
                 self.compare(self.y, v);
-                2 + extra
+                CYCLES[opcode as usize] + extra
             }
             Bit => {
                 let (v, base) = match opcode {
@@ -417,7 +439,7 @@ impl Cpu {
                     let r = v << 1;
                     bus.write(a, r);
                     self.set_nz(r);
-                    if matches!(opcode, 0x06 | 0x16) { 5 } else { 6 }
+                    CYCLES[opcode as usize]
                 }
             }
             Lsr => {
@@ -433,7 +455,7 @@ impl Cpu {
                     let r = v >> 1;
                     bus.write(a, r);
                     self.set_nz(r);
-                    if matches!(opcode, 0x46 | 0x56) { 5 } else { 6 }
+                    CYCLES[opcode as usize]
                 }
             }
             Rol => {
@@ -451,7 +473,7 @@ impl Cpu {
                     let r = (v << 1) | c;
                     bus.write(a, r);
                     self.set_nz(r);
-                    if matches!(opcode, 0x26 | 0x36) { 5 } else { 6 }
+                    CYCLES[opcode as usize]
                 }
             }
             Ror => {
@@ -469,7 +491,7 @@ impl Cpu {
                     let r = (v >> 1) | c;
                     bus.write(a, r);
                     self.set_nz(r);
-                    if matches!(opcode, 0x66 | 0x76) { 5 } else { 6 }
+                    CYCLES[opcode as usize]
                 }
             }
             Inc => {
@@ -477,14 +499,14 @@ impl Cpu {
                 let r = bus.read(a).wrapping_add(1);
                 bus.write(a, r);
                 self.set_nz(r);
-                if matches!(opcode, 0xe6 | 0xf6) { 5 } else { 6 }
+                CYCLES[opcode as usize]
             }
             Dec => {
                 let a = self.rmw_addr(opcode, bus);
                 let r = bus.read(a).wrapping_sub(1);
                 bus.write(a, r);
                 self.set_nz(r);
-                if matches!(opcode, 0xc6 | 0xd6) { 5 } else { 6 }
+                CYCLES[opcode as usize]
             }
             Inx => { self.x = self.x.wrapping_add(1); self.set_nz(self.x); 2 }
             Iny => { self.y = self.y.wrapping_add(1); self.set_nz(self.y); 2 }
@@ -737,6 +759,53 @@ mod tests {
         let mut cpu = Cpu::new();
         cpu.reset(bus);
         cpu
+    }
+
+    #[test]
+    fn instruction_cycle_counts() {
+        // (program, expected cycles of its first instruction); X = Y = 0x10.
+        let cases: &[(&[u8], u64)] = &[
+            (&[0xa9, 0x00], 2),             // LDA #
+            (&[0xa5, 0x00], 3),             // LDA zp
+            (&[0xb5, 0x00], 4),             // LDA zp,X
+            (&[0xad, 0x00, 0x02], 4),       // LDA abs
+            (&[0xbd, 0x00, 0x02], 4),       // LDA abs,X
+            (&[0xbd, 0xf8, 0x02], 5),       // LDA abs,X page cross
+            (&[0xa1, 0x00], 6),             // LDA (zp,X)
+            (&[0xb1, 0x40], 5),             // LDA (zp),Y
+            (&[0xb1, 0x42], 6),             // LDA (zp),Y page cross
+            (&[0x6d, 0x00, 0x02], 4),       // ADC abs
+            (&[0xcd, 0x00, 0x02], 4),       // CMP abs
+            (&[0xec, 0x00, 0x02], 4),       // CPX abs
+            (&[0x85, 0x00], 3),             // STA zp
+            (&[0x8d, 0x00, 0x02], 4),       // STA abs
+            (&[0x9d, 0x00, 0x02], 5),       // STA abs,X
+            (&[0x91, 0x40], 6),             // STA (zp),Y
+            (&[0x81, 0x00], 6),             // STA (zp,X)
+            (&[0x96, 0x00], 4),             // STX zp,Y
+            (&[0x8c, 0x00, 0x02], 4),       // STY abs
+            (&[0x0a], 2),                   // ASL A
+            (&[0x06, 0x00], 5),             // ASL zp
+            (&[0x16, 0x00], 6),             // ASL zp,X
+            (&[0x0e, 0x00, 0x02], 6),       // ASL abs
+            (&[0x1e, 0x00, 0x02], 7),       // ASL abs,X
+            (&[0xfe, 0x00, 0x02], 7),       // INC abs,X
+            (&[0xd6, 0x00], 6),             // DEC zp,X
+            (&[0x1c, 0xf8, 0x02], 5),       // NOP abs,X page cross
+        ];
+        for &(program, expected) in cases {
+            let mut bus = TestBus::new();
+            bus.mem[0x40] = 0x00; // ($40) = $0200
+            bus.mem[0x41] = 0x02;
+            bus.mem[0x42] = 0xf8; // ($42) = $02f8
+            bus.mem[0x43] = 0x02;
+            let mut cpu = run(program, &mut bus);
+            cpu.x = 0x10;
+            cpu.y = 0x10;
+            bus.cycles = 0;
+            cpu.step(&mut bus);
+            assert_eq!(bus.cycles, expected, "opcode {:#04x}", program[0]);
+        }
     }
 
     #[test]
