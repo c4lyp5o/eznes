@@ -152,6 +152,11 @@ pub struct Ppu {
     /// Sprite 0 hit found by the line renderer (which runs at dot 0), as
     /// (scanline, dot): the flag becomes visible once the PPU is past it.
     hit_at: Option<(i16, u16)>,
+    /// The I/O "decay register": what reads give for bits the register
+    /// does not drive. Each bit falls to 0 when not refreshed for a while;
+    /// `io_refreshed` is the frame each bit was last set.
+    io_latch: u8,
+    io_refreshed: [u64; 8],
     pub frame_pending: bool,
     pub last_a12: bool,
     /// Derived from `oam` and the sprite size; not saved. Writes to `oam`
@@ -181,6 +186,8 @@ impl Ppu {
             nmi_delay: false,
             vbl_suppress: false,
             hit_at: None,
+            io_latch: 0,
+            io_refreshed: [0; 8],
             frame_pending: false,
             last_a12: false,
             sprite_lines: SpriteLines::new(),
@@ -194,6 +201,28 @@ impl Ppu {
     fn nmi_enable(&self) -> bool { self.ppuctrl & 0x80 != 0 }
     fn rendering_enabled(&self) -> bool { self.ppumask & 0x18 != 0 }
     fn increment(&self) -> u16 { if self.ppuctrl & 0x04 != 0 { 32 } else { 1 } }
+
+    /// A CPU write to any PPU register: it sets the whole decay register.
+    pub fn bus_write(&mut self, value: u8) {
+        self.io_latch = value;
+        self.io_refreshed = [self.frame; 8];
+    }
+
+    /// A CPU read of a PPU register whose `driven` bits are `value`: those
+    /// bits refresh the decay register, the others read back from it.
+    pub fn bus_read(&mut self, value: u8, driven: u8) -> u8 {
+        // About 600 ms without a refresh and a bit has decayed.
+        const DECAY_FRAMES: u64 = 36;
+        for (bit, at) in self.io_refreshed.iter_mut().enumerate() {
+            if driven >> bit & 1 == 1 {
+                *at = self.frame;
+            } else if self.frame.saturating_sub(*at) >= DECAY_FRAMES {
+                self.io_latch &= !(1 << bit);
+            }
+        }
+        self.io_latch = (self.io_latch & !driven) | (value & driven);
+        self.io_latch
+    }
 
     /// Set the sprite 0 hit flag if the PPU has reached the hit's dot.
     fn resolve_hit(&mut self) {
@@ -224,8 +253,9 @@ impl Ppu {
     }
 
     pub fn read_oam(&mut self) -> u8 {
-        
-        self.oam[self.oamaddr as usize]
+        let value = self.oam[self.oamaddr as usize];
+        // Attribute bytes have no bits 2-4.
+        if self.oamaddr & 3 == 2 { value & 0xe3 } else { value }
     }
 
     pub fn write_oam(&mut self, value: u8) {
@@ -740,6 +770,7 @@ impl Ppu {
         let (line, dot) = self.hit_at.unwrap_or((-1, 0));
         w.u16(line as u16);
         w.u16(dot);
+        w.u8(self.io_latch);
     }
 
     /// Load a state; `v3` is false for format 2, which had no pending hit.
@@ -764,13 +795,16 @@ impl Ppu {
         self.frame_pending = r.bool()?;
         self.last_a12 = r.bool()?;
         self.hit_at = None;
+        self.io_latch = 0;
         if v3 {
             let line = r.u16()? as i16;
             let dot = r.u16()?;
             if line >= 0 {
                 self.hit_at = Some((line, dot));
             }
+            self.io_latch = r.u8()?;
         }
+        self.io_refreshed = [self.frame; 8];
         Ok(())
     }
 }
@@ -785,6 +819,24 @@ mod tests {
     impl ChrBus for FakeChr {
         fn read_chr(&mut self, addr: u16) -> u8 { self.0[(addr as usize) & 0x1fff] }
         fn write_chr(&mut self, addr: u16, value: u8) { self.0[(addr as usize) & 0x1fff] = value; }
+    }
+
+    #[test]
+    fn undriven_bits_read_back_the_last_write_until_they_decay() {
+        let mut ppu = Ppu::new();
+        ppu.bus_write(0xab);
+        // A write-only register gives the whole latch.
+        assert_eq!(ppu.bus_read(0, 0), 0xab);
+        // $2002 drives bits 7-5 only.
+        assert_eq!(ppu.bus_read(0x40, 0xe0), 0x4b);
+        // Bits not refreshed for about 600 ms fall to 0; driven reads refresh.
+        ppu.frame += 40;
+        assert_eq!(ppu.bus_read(0xff, 0x0f), 0x0f);
+        // OAM attribute bytes have no bits 2-4.
+        ppu.write_oam_addr(2);
+        ppu.write_oam(0xff);
+        ppu.write_oam_addr(2);
+        assert_eq!(ppu.read_oam(), 0xe3);
     }
 
     #[test]

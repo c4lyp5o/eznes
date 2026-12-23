@@ -207,16 +207,29 @@ impl Machine {
 
     fn ppu_read_register(&mut self, reg: u16) -> u8 {
         self.catch_up_ppu();
+        // Bits a register does not drive read back from the PPU's decay
+        // register (open bus).
         match reg {
-            2 => self.ppu.read_status(),
-            4 => self.ppu.read_oam(),
-            7 => self.ppu.read_data(&mut self.cart, self.mirroring),
-            _ => 0,
+            2 => {
+                let v = self.ppu.read_status();
+                self.ppu.bus_read(v, 0xe0)
+            }
+            4 => {
+                let v = self.ppu.read_oam();
+                self.ppu.bus_read(v, 0xff)
+            }
+            7 => {
+                let palette = self.ppu.v & 0x3fff >= 0x3f00;
+                let v = self.ppu.read_data(&mut self.cart, self.mirroring);
+                self.ppu.bus_read(v, if palette { 0x3f } else { 0xff })
+            }
+            _ => self.ppu.bus_read(0, 0),
         }
     }
 
     fn ppu_write_register(&mut self, reg: u16, value: u8) {
         self.catch_up_ppu();
+        self.ppu.bus_write(value);
         match reg {
             0 => self.ppu.write_ctrl(value),
             1 => self.ppu.write_mask(value),
