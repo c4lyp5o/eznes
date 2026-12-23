@@ -14,6 +14,15 @@ pub const KEYS: &[(u8, &str)] = &[
     (button::SELECT, "Backspace Select"),
 ];
 
+/// Front-end hotkeys, for the Controls screen.
+pub const HOTKEYS: &[&str] = &[
+    "Tab       Fast-forward (hold)",
+    "F5 / F9   Quick save / load",
+    "F2        Next picture filter",
+    "F12       Screenshot",
+    "Esc / P   Pause menu",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;

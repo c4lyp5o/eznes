@@ -77,6 +77,8 @@ struct App {
     speed: f64,
     /// Holds emulation to `cfg.fps_cap`.
     pacer: Pacer,
+    /// Tab was held on the last tick (fast-forward).
+    fast: bool,
     layer: Layer,
     /// Bumped whenever `frame` changes, so the filter only reruns on a new
     /// picture.
@@ -187,6 +189,7 @@ impl App {
             rate_frames: 0,
             speed: 0.0,
             pacer: Pacer::new(cfg.fps()),
+            fast: false,
             layer: Layer::None,
             frame_gen: 0,
             scaler: Scaler::new(cfg.filter),
@@ -390,20 +393,30 @@ impl App {
         // Run whole frames so the picture and the audio stay coherent: as
         // many as the cap says are due (at least one when uncapped), within
         // the time budget of this window tick.
+        // Tab held: run flat out for the slice. On release the cap starts
+        // afresh rather than owing (or being owed) the skipped time.
+        let fast = self.win.is_key_down(Key::Tab);
+        if self.fast && !fast {
+            self.pacer.reset();
+        }
+        self.fast = fast;
         let before = m.frames_run;
-        let due = self.pacer.due();
+        let due = if fast { u64::MAX } else { self.pacer.due() };
         let mut ran = 0;
         while ran < due && (ran == 0 || started.elapsed() < budget) {
             m.step_frame();
             ran += 1;
         }
-        self.pacer.ran(ran);
+        if !fast {
+            self.pacer.ran(ran);
+        }
         // Only the last frame of the slice is shown.
         self.frame = Framebuffer::from_rgb8(&m.frame_rgb, NES_W, NES_H);
         self.frame_gen += 1;
         if let Some(sound) = &self.sound {
+            // Fast-forwarded sound would only pile up behind the picture.
             let samples = m.drain_samples();
-            if !samples.is_empty() {
+            if !samples.is_empty() && !fast {
                 sound.feed_mono(&samples);
             }
         }
@@ -423,12 +436,8 @@ impl App {
         let lh = draw::line_height(scale);
         let y = (H - lh - 2) as i32;
         draw::shade(&mut self.fb, 0, y - 2, W, lh + 4, color::BG, 200);
-        let s = format!(
-            "{} frames   {:.1} fps (cap {})   Esc: menu",
-            m.frames_run,
-            self.speed,
-            cap_label(self.cfg.fps_cap)
-        );
+        let cap = if self.fast { ">> fast-forward".into() } else { format!("cap {}", cap_label(self.cfg.fps_cap)) };
+        let s = format!("{} frames   {:.1} fps ({cap})   Esc: menu", m.frames_run, self.speed);
         draw::text(&mut self.fb, 6, y, &s, color::TEXT, scale);
     }
 
@@ -471,11 +480,12 @@ impl App {
         let lines: Vec<String> = pad::KEYS
             .iter()
             .map(|(_, label)| label.to_string())
-            .chain(["Esc       Pause menu".into()])
+            .chain([String::new()])
+            .chain(pad::HOTKEYS.iter().map(|s| s.to_string()))
             .collect();
         let mut m = Menu::new("Controls (any key closes)", lines);
         m.highlight = false;
-        m.draw(&mut self.fb, 10, 2, true);
+        m.draw(&mut self.fb, 12, 2, true);
     }
 
     fn mouse(&mut self) -> Option<(i32, i32, bool)> {
@@ -686,7 +696,25 @@ impl App {
                 }
             }
             Screen::Running => {
-                if self.win.is_key_pressed(Key::Escape, KeyRepeat::No) {
+                let pressed = |k| self.win.is_key_pressed(k, KeyRepeat::No);
+                let (save, load, shot, filter) =
+                    (pressed(Key::F5), pressed(Key::F9), pressed(Key::F12), pressed(Key::F2));
+                if save {
+                    self.save_slot(1);
+                }
+                if load {
+                    self.load_slot(1);
+                }
+                if shot {
+                    self.screenshot();
+                }
+                if filter {
+                    self.next_filter();
+                    self.toast(format!("Picture: {}", self.cfg.filter.label()));
+                }
+                if self.win.is_key_pressed(Key::Escape, KeyRepeat::No)
+                    || self.win.is_key_pressed(Key::P, KeyRepeat::No)
+                {
                     self.refresh_pause();
                     self.pause.selected = 0;
                     self.paused_at = Instant::now();
