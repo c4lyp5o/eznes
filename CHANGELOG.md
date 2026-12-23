@@ -26,8 +26,9 @@
   from $2006/$2007, fixing split screens such as Super Mario Bros. 3's
   status bar.
 - MMC1 PRG mode 2 mapped the wrong bank at $8000.
-- APU: the frame sequencer follows the hardware steps in both modes, a
-  $4017 write with bit 7 clocks at once, and the output goes through the
+- APU: the frame sequencer follows the hardware steps in both modes and
+  restarts 3 or 4 cycles after a $4017 write, register accesses land on
+  their own bus cycle, a $4017 write with bit 7 clocks at once, and the output goes through the
   console's filters (it used to sit on a large DC offset and clip).
 - PPU: register accesses see the PPU at their own cycle; the $2002/vblank
   race; NMI enable edge and delay; the odd-frame short line; sprite 0 hit

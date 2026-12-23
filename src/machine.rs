@@ -41,6 +41,8 @@ pub struct Machine {
     /// catch the PPU up to the access's cycle. Transient, not saved.
     bus_cycles: u32,
     ppu_dots_run: u32,
+    /// CPU cycles of the current instruction the APU has already run.
+    apu_cycles_run: u32,
     mirroring: Mirroring,
     pub sample_clock: f64,
 }
@@ -64,6 +66,7 @@ impl Machine {
             dma_wait: false,
             bus_cycles: 0,
             ppu_dots_run: 0,
+            apu_cycles_run: 0,
             mirroring,
             sample_clock: 0.0,
         };
@@ -111,6 +114,7 @@ impl Machine {
             0x2000..=0x3fff => self.ppu_read_register(addr & 7),
             0x4000..=0x4017 => match addr {
                 0x4015 => {
+                    self.catch_up_apu();
                     let cart = &self.cart;
                     self.apu.read_status(&mut |a| cart.read_prg(a))
                 }
@@ -140,6 +144,7 @@ impl Machine {
             0x0000..=0x1fff => self.ram[(addr as usize) & 0x07ff] = value,
             0x2000..=0x3fff => self.ppu_write_register(addr & 7, value),
             0x4000..=0x4013 | 0x4015 | 0x4017 => {
+                self.catch_up_apu();
                 let cart = &self.cart;
                 self.apu.write(addr, value, &mut |a| cart.read_prg(a));
             }
@@ -171,6 +176,17 @@ impl Machine {
 
     /// Run the PPU up to the current bus cycle of the instruction, so a
     /// register access sees it as the CPU would at that cycle.
+    /// Run the APU through the current bus access (the instruction's
+    /// `bus_cycles`-th cycle), as `catch_up_ppu` does for the PPU.
+    fn catch_up_apu(&mut self) {
+        let target = self.bus_cycles;
+        if target > self.apu_cycles_run {
+            let cart = &self.cart;
+            self.apu.clock((target - self.apu_cycles_run) as u64, &mut |a| cart.read_prg(a));
+            self.apu_cycles_run = target;
+        }
+    }
+
     fn catch_up_ppu(&mut self) {
         let target = self.bus_cycles * 3;
         if target > self.ppu_dots_run {
@@ -237,7 +253,8 @@ impl Machine {
             }
         }
         let cart = &self.cart;
-        self.apu.clock(cycles as u64, &mut |a| cart.read_prg(a));
+        self.apu.clock(cycles.saturating_sub(self.apu_cycles_run) as u64, &mut |a| cart.read_prg(a));
+        self.apu_cycles_run = 0;
         let irq = self.apu.irq_pending() || self.cart.irq_pending();
         cpu.set_irq(irq);
     }

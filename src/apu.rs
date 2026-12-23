@@ -29,6 +29,11 @@ const NOISE_PERIODS: [u16; 16] = [
 /// DMC output periods in CPU cycles (NTSC), by rate index.
 const DMC_RATES: [u16; 16] = [428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54];
 
+/// CPU cycles from a $4017 write to the sequence restart, by the parity
+/// of the cycle it was written on.
+const FRAME_HOLD_EVEN: u64 = 3;
+const FRAME_HOLD_ODD: u64 = 4;
+
 /// Frame-sequence length in CPU cycles: 4-step and 5-step mode. The
 /// position wraps to 0 at these.
 const SEQ4_LEN: u64 = 29830;
@@ -570,6 +575,9 @@ pub struct Apu {
     dmc: Dmc,
     /// CPU cycles into the current frame sequence (wraps at its length).
     frame_counter: u64,
+    /// After a $4017 write the sequence restarts 3 or 4 cycles later: the
+    /// cycles still to wait, during which the counter holds.
+    frame_hold: u64,
     five_step: bool,
     irq_inhibit: bool,
     frame_irq: bool,
@@ -604,6 +612,7 @@ impl Apu {
             noise: Noise::new(),
             dmc: Dmc::new(),
             frame_counter: 0,
+            frame_hold: 0,
             five_step: false,
             irq_inhibit: false,
             frame_irq: false,
@@ -669,6 +678,8 @@ impl Apu {
                 self.irq_inhibit = value & 0x40 != 0;
                 if self.irq_inhibit { self.frame_irq = false; }
                 self.frame_counter = 0;
+                // Written on an APU cycle (even CPU cycle): 3 cycles, else 4.
+                self.frame_hold = if self.apu_cycle & 1 == 0 { FRAME_HOLD_EVEN } else { FRAME_HOLD_ODD };
                 // 5-step mode clocks the units at once.
                 if self.five_step {
                     self.quarter_frame();
@@ -721,7 +732,7 @@ impl Apu {
         // frame IRQ, or a DMC clock while its IRQ is armed.
         let mut next = u64::MAX;
         if !self.five_step && !self.irq_inhibit {
-            next = self.apu_cycle + (SEQ4_LEN - 2).saturating_sub(self.frame_counter).max(1);
+            next = self.apu_cycle + self.frame_hold + (SEQ4_LEN - 2).saturating_sub(self.frame_counter).max(1);
         }
         if self.dmc.irq_enabled && self.dmc.busy() {
             next = next.min(self.apu_cycle + self.dmc.timer as u64);
@@ -733,7 +744,7 @@ impl Apu {
         while self.apu_cycle < self.cpu_cycles {
             let remaining = (self.cpu_cycles - self.apu_cycle).min(u32::MAX as u64) as u32;
             let step = self.next_step();
-            let to_step = (step - self.frame_counter) as u32;
+            let to_step = (self.frame_hold + step - self.frame_counter) as u32;
             let mut n = remaining.min(to_step).min(self.dmc.timer as u32);
 
             // The sample accumulator is stepped cycle by cycle so the float
@@ -759,7 +770,9 @@ impl Apu {
             self.triangle.advance_timer(n);
             self.noise.advance_timer(n);
 
-            self.frame_counter += n as u64;
+            let held = (n as u64).min(self.frame_hold);
+            self.frame_hold -= held;
+            self.frame_counter += n as u64 - held;
             if self.frame_counter == step {
                 self.frame_step();
             }
@@ -838,7 +851,11 @@ impl Apu {
         self.triangle.clock_timer();
         self.noise.clock_timer();
 
-        self.frame_counter += 1;
+        if self.frame_hold > 0 {
+            self.frame_hold -= 1;
+        } else {
+            self.frame_counter += 1;
+        }
         let at_step = matches!(
             (self.five_step, self.frame_counter),
             (_, 7457 | 14913 | 22371) | (false, 29828..=29830) | (true, 37281 | 37282)
@@ -1003,6 +1020,7 @@ impl Apu {
         for v in [f.hp90.0, f.hp90.1, f.hp440.0, f.hp440.1, f.lp14k] {
             w.u64(v.to_bits());
         }
+        w.u8(self.frame_hold as u8);
     }
 
     /// Load a state; `with_dmc` is false for states from before the DMC
@@ -1070,7 +1088,9 @@ impl Apu {
                 *v = f64::from_bits(r.u64()?);
             }
             self.filter = OutputFilter { hp90: (f[0], f[1]), hp440: (f[2], f[3]), lp14k: f[4] };
+            self.frame_hold = r.u8()?.min(FRAME_HOLD_ODD as u8) as u64;
         } else {
+            self.frame_hold = 0;
             self.dmc = Dmc::new();
             self.filter = OutputFilter::default();
             let len = if self.five_step { SEQ5_LEN } else { SEQ4_LEN };
@@ -1200,12 +1220,13 @@ mod tests {
             apu.sync(&mut |_| 0);
             apu.pulse1.length
         };
-        apu.clock(14912, mem);
+        // Written on an even cycle: the sequence starts 3 cycles later.
+        apu.clock(FRAME_HOLD_EVEN + 14912, mem);
         assert_eq!(length(&mut apu), 254);
         apu.clock(1, mem);
-        assert_eq!(length(&mut apu), 253, "first half frame at 14913");
+        assert_eq!(length(&mut apu), 253, "first half frame at 3 + 14913");
         apu.clock(29829 - 14913, mem);
-        assert_eq!(length(&mut apu), 252, "second at 29829");
+        assert_eq!(length(&mut apu), 252, "second at 3 + 29829");
         assert!(apu.irq_pending(), "4-step mode flags the frame IRQ");
         // 5-step mode clocks the length counter at once; bit 6 clears the
         // IRQ, and 5-step mode raises none.
