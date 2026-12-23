@@ -1,7 +1,10 @@
 //! The windowed front end: launcher, ROM browser, running view with a status
 //! bar, and a pause menu (save/load state slots, screenshot, scale, sound,
-//! frame cap, controls). Everything is drawn by `ui::draw` into the same
-//! 512x480 buffer the game is scanned out to; minifb only shows it.
+//! frame cap, picture filter, controls). Everything is drawn by `ui::draw`
+//! into one 512x480 surface with the game doubled in it. At window scale 2 and
+//! up, that surface is presented at twice the size, with the game's pixels
+//! replaced by the picture filter's output (see [`compose`]); minifb scales
+//! the rest of the way.
 //!
 //! Emulation runs in wall-clock slices (~16 ms) between window updates. Pad
 //! input is applied at slice boundaries.
@@ -21,10 +24,25 @@ use crate::fb::Framebuffer;
 use crate::frame::{HEIGHT as NES_H, WIDTH as NES_W};
 use crate::machine::{Machine, button};
 use crate::pace::Pacer;
+use crate::video::{Filter, Scaler};
 
 const W: usize = 512;
 const H: usize = 480;
 const SLOTS: usize = 4;
+
+/// What the game picture looks like in `App::fb` this frame, for [`compose`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    /// Not shown (launcher, browser).
+    None,
+    /// Doubled, as drawn by `blit`.
+    Game,
+    /// Doubled and darkened behind a menu.
+    Dimmed,
+}
+
+/// How far menus darken the game behind them.
+const DIM: u32 = 110;
 
 enum Screen {
     Launcher,
@@ -59,20 +77,36 @@ struct App {
     speed: f64,
     /// Holds emulation to `cfg.fps_cap`.
     pacer: Pacer,
+    layer: Layer,
+    /// Bumped whenever `frame` changes, so the filter only reruns on a new
+    /// picture.
+    frame_gen: u64,
+    scaler: Scaler,
+    /// (frame_gen, filter, factor) the scaler's output was made for.
+    scaled: Option<(u64, Filter, usize)>,
+    /// The window image when it is bigger than `fb`.
+    out: Vec<u32>,
     quit: bool,
 }
 
+/// How many window pixels each 512x480 surface pixel gets before minifb's
+/// own scaling: 1 at window scale 1, else 2 (the game drawn at 4x, enough
+/// for the filters; minifb doubles it again for 4x and 8x).
+fn render_factor(scale: u32) -> usize {
+    scale.clamp(1, 2) as usize
+}
+
 fn open_window(scale: u32) -> Result<Window, String> {
-    let s = match scale {
+    let r = render_factor(scale);
+    let s = match scale / r as u32 {
         2 => Scale::X2,
         4 => Scale::X4,
-        8 => Scale::X8,
         _ => Scale::X1,
     };
     let mut win = Window::new(
         &format!("eznes {}", env!("CARGO_PKG_VERSION")),
-        W,
-        H,
+        W * r,
+        H * r,
         WindowOptions {
             scale: s,
             resize: true,
@@ -153,9 +187,15 @@ impl App {
             rate_frames: 0,
             speed: 0.0,
             pacer: Pacer::new(cfg.fps()),
+            layer: Layer::None,
+            frame_gen: 0,
+            scaler: Scaler::new(cfg.filter),
+            scaled: None,
+            out: Vec::new(),
             quit: false,
             cfg,
         };
+        app.pause.min_width = draw::text_width("FPS cap: 60 (real time)", 2);
         app.open_sound();
         app.refresh_launcher();
         Ok(app)
@@ -186,6 +226,7 @@ impl App {
             format!("ROM:   {}", name_of(&self.cfg.rom)),
             "Load state...".into(),
             format!("Window scale: {}x", self.cfg.scale),
+            format!("Picture: {}", self.cfg.filter.label()),
             "Controls".into(),
             "Quit".into(),
         ]);
@@ -208,6 +249,7 @@ impl App {
             format!("Sound: {sound}"),
             format!("FPS cap: {cap}"),
             format!("Window scale: {}x", self.cfg.scale),
+            format!("Picture: {}", self.cfg.filter.label()),
             "Controls".into(),
             "Back to launcher".into(),
         ]);
@@ -290,6 +332,7 @@ impl App {
         }) {
             Ok(m) => {
                 self.frame = Framebuffer::from_rgb8(&m.frame_rgb, NES_W, NES_H);
+                self.frame_gen += 1;
                 self.machine = Some(m);
                 self.screen = Screen::Running;
                 self.toast(format!("Loaded slot {slot}"));
@@ -357,6 +400,7 @@ impl App {
         self.pacer.ran(ran);
         // Only the last frame of the slice is shown.
         self.frame = Framebuffer::from_rgb8(&m.frame_rgb, NES_W, NES_H);
+        self.frame_gen += 1;
         if let Some(sound) = &self.sound {
             let samples = m.drain_samples();
             if !samples.is_empty() {
@@ -419,7 +463,11 @@ impl App {
     }
 
     fn draw_help(&mut self) {
-        self.fb = self.frame.clone();
+        if self.machine.is_some() {
+            self.draw_game(true);
+        } else {
+            draw::fill(&mut self.fb, 0, 0, W, H, color::BG);
+        }
         let lines: Vec<String> = pad::KEYS
             .iter()
             .map(|(_, label)| label.to_string())
@@ -434,10 +482,11 @@ impl App {
         let down = self.win.get_mouse_down(MouseButton::Left);
         let clicked = down && !self.mouse_was_down;
         self.mouse_was_down = down;
+        let r = render_factor(self.cfg.scale) as f32;
         let pos = self
             .win
             .get_mouse_pos(MouseMode::Discard)
-            .map(|(x, y)| (x as i32, y as i32))?;
+            .map(|(x, y)| ((x / r) as i32, (y / r) as i32))?;
         if self.mouse_last.is_some_and(|l| l != pos) {
             self.mouse_moves += 1;
         }
@@ -471,7 +520,11 @@ impl App {
                 self.set_scale(s);
                 self.refresh_launcher();
             }
-            4 => self.screen = Screen::Help,
+            4 => {
+                self.next_filter();
+                self.refresh_launcher();
+            }
+            5 => self.screen = Screen::Help,
             _ => self.quit = true,
         }
     }
@@ -504,13 +557,61 @@ impl App {
                 self.set_scale(s);
                 self.refresh_pause();
             }
-            8 => self.screen = Screen::Help,
+            8 => {
+                self.next_filter();
+                self.refresh_pause();
+            }
+            9 => self.screen = Screen::Help,
             _ => {
                 self.machine = None;
                 self.refresh_launcher();
                 self.screen = Screen::Launcher;
             }
         }
+    }
+
+    fn next_filter(&mut self) {
+        self.cfg.filter = self.cfg.filter.next();
+        let _ = self.cfg.save();
+    }
+
+    /// The last frame, doubled into `fb` over the background; `dim` darkens it
+    /// behind a menu.
+    fn draw_game(&mut self, dim: bool) {
+        draw::fill(&mut self.fb, 0, 0, W, H, color::BG);
+        blit(&self.frame, &mut self.fb);
+        if dim {
+            draw::shade(&mut self.fb, 0, 0, W, H, color::BG, DIM);
+        }
+        self.layer = if dim { Layer::Dimmed } else { Layer::Game };
+    }
+
+    /// Show `fb`, through the picture filter where it shows the game.
+    fn present(&mut self) -> Result<(), String> {
+        let r = render_factor(self.cfg.scale);
+        let filtered = self.layer != Layer::None && self.cfg.filter != Filter::Nearest;
+        if r == 1 && !filtered {
+            return self
+                .win
+                .update_with_buffer(self.fb.as_u32_slice(), W, H)
+                .map_err(|e| format!("present: {e}"));
+        }
+        let hi = if filtered {
+            let key = (self.frame_gen, self.cfg.filter, r);
+            if self.scaled != Some(key) {
+                self.scaler.filter = self.cfg.filter;
+                self.scaler.run(self.frame.as_u32_slice(), NES_W, NES_H, 2 * r);
+                self.scaled = Some(key);
+            }
+            Some(self.scaler.output())
+        } else {
+            None
+        };
+        let dim = (self.layer == Layer::Dimmed).then_some(DIM);
+        compose(self.fb.as_u32_slice(), self.frame.as_u32_slice(), hi, dim, r, &mut self.out);
+        self.win
+            .update_with_buffer(&self.out, W * r, H * r)
+            .map_err(|e| format!("present: {e}"))
     }
 
     fn picked(&mut self, path: PathBuf) {
@@ -532,6 +633,7 @@ impl App {
             keys.clear();
         }
         let mouse = self.mouse();
+        self.layer = Layer::None;
         let screen = std::mem::replace(&mut self.screen, Screen::Launcher);
         self.screen = match screen {
             Screen::Launcher => {
@@ -594,9 +696,7 @@ impl App {
                     // replace below then returns whatever it settled on.
                     self.screen = Screen::Running;
                     self.emulate(Duration::from_millis(16));
-                    draw::fill(&mut self.fb, 0, 0, W, H, color::BG);
-                    // Centre the 256x240 frame in the 512x480 surface.
-                    blit(&self.frame, &mut self.fb);
+                    self.draw_game(false);
                     if self.cfg.status {
                         self.draw_status();
                     }
@@ -626,9 +726,7 @@ impl App {
                     Event::None => {}
                 }
                 if matches!(self.screen, Screen::Paused) {
-                    draw::fill(&mut self.fb, 0, 0, W, H, color::BG);
-                    blit(&self.frame, &mut self.fb);
-                    draw::shade(&mut self.fb, 0, 0, W, H, color::BG, 110);
+                    self.draw_game(true);
                     self.pause.draw(&mut self.fb, 12, 2, true);
                 }
                 std::mem::replace(&mut self.screen, Screen::Launcher)
@@ -664,10 +762,10 @@ impl App {
                     }
                     Event::Cancel => back,
                     Event::None => {
-                        draw::fill(&mut self.fb, 0, 0, W, H, color::BG);
                         if self.machine.is_some() {
-                            blit(&self.frame, &mut self.fb);
-                            draw::shade(&mut self.fb, 0, 0, W, H, color::BG, 110);
+                            self.draw_game(true);
+                        } else {
+                            draw::fill(&mut self.fb, 0, 0, W, H, color::BG);
                         }
                         self.slots.draw(&mut self.fb, SLOTS, 2, true);
                         Screen::Slots { save }
@@ -693,17 +791,46 @@ impl App {
         match self.screen {
             Screen::Launcher if self.machine.is_none() => {}
             Screen::Paused => {
-                draw::fill(&mut self.fb, 0, 0, W, H, color::BG);
-                blit(&self.frame, &mut self.fb);
-                draw::shade(&mut self.fb, 0, 0, W, H, color::BG, 110);
+                self.draw_game(true);
                 self.pause.draw(&mut self.fb, 12, 2, true);
             }
             _ => {}
         }
         self.draw_toast();
-        self.win
-            .update_with_buffer(self.fb.as_u32_slice(), W, H)
-            .map_err(|e| format!("present: {e}"))
+        self.present()
+    }
+}
+
+/// Build the window image, `r` times the size of the UI surface `fb`
+/// (512x480). Each surface pixel becomes an `r`x`r` block, except where it
+/// still shows the game exactly as `blit` drew it (darkened by `dim`, if
+/// given): there the block comes from `hi`, the game picture filtered to the
+/// window's size. Menus, text and the status bar keep their crisp pixels.
+fn compose(fb: &[u32], frame: &[u32], hi: Option<&[u32]>, dim: Option<u32>, r: usize, out: &mut Vec<u32>) {
+    let ow = W * r;
+    out.resize(ow * H * r, 0);
+    for y in 0..H {
+        let line = &fb[y * W..][..W];
+        let game = &frame[(y / 2) * NES_W..][..NES_W];
+        for (x, &p) in line.iter().enumerate() {
+            let base = y * r * ow + x * r;
+            let shown = |g: u32| dim.map_or(g, |a| draw::mix(g, color::BG, a));
+            match hi {
+                Some(hi) if p == shown(game[x / 2]) => {
+                    for dy in 0..r {
+                        let row = base + dy * ow;
+                        for dx in 0..r {
+                            out[row + dx] = shown(hi[row + dx]);
+                        }
+                    }
+                }
+                _ => {
+                    for dy in 0..r {
+                        out[base + dy * ow..][..r].fill(p);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -751,4 +878,59 @@ pub fn run(rom: Option<PathBuf>) -> Result<(), String> {
     }
     let _ = app.cfg.save();
     end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game() -> Framebuffer {
+        let mut f = Framebuffer::new(NES_W, NES_H);
+        for y in 0..NES_H {
+            for x in 0..NES_W {
+                f.set_pixel(x, y, ((x * 7 + y * 13) as u32) << 8);
+            }
+        }
+        f
+    }
+
+    #[test]
+    fn compose_takes_the_filtered_game_and_keeps_ui_pixels() {
+        let frame = game();
+        let mut fb = Framebuffer::new(W, H);
+        blit(&frame, &mut fb);
+        fb.set_pixel(10, 20, 0xabcdef); // a UI pixel over the game
+        let hi: Vec<u32> = (0..W * 2 * H * 2).map(|i| i as u32 | 0x0100_0000).collect();
+        let mut out = Vec::new();
+        compose(fb.as_u32_slice(), frame.as_u32_slice(), Some(&hi), None, 2, &mut out);
+        assert_eq!(out.len(), W * 2 * H * 2);
+        let at = |x: usize, y: usize| out[y * W * 2 + x];
+        assert_eq!(at(0, 0), hi[0], "game pixels come from the filtered picture");
+        assert_eq!(at(101, 77), hi[77 * W * 2 + 101]);
+        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            assert_eq!(at(20 + dx, 40 + dy), 0xabcdef, "UI pixels are enlarged as they are");
+        }
+    }
+
+    #[test]
+    fn compose_dims_the_filtered_game_behind_menus() {
+        let frame = game();
+        let mut fb = Framebuffer::new(W, H);
+        blit(&frame, &mut fb);
+        draw::shade(&mut fb, 0, 0, W, H, color::BG, DIM);
+        let hi = vec![0xffffff; W * 2 * H * 2];
+        let mut out = Vec::new();
+        compose(fb.as_u32_slice(), frame.as_u32_slice(), Some(&hi), Some(DIM), 2, &mut out);
+        assert!(out.iter().all(|&p| p == draw::mix(0xffffff, color::BG, DIM)));
+    }
+
+    #[test]
+    fn compose_without_a_filter_enlarges_everything() {
+        let frame = game();
+        let mut fb = Framebuffer::new(W, H);
+        blit(&frame, &mut fb);
+        let mut out = Vec::new();
+        compose(fb.as_u32_slice(), frame.as_u32_slice(), None, None, 2, &mut out);
+        assert_eq!(out[3 * W * 2 + 5], fb.pixel(2, 1));
+    }
 }

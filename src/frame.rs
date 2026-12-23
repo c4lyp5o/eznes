@@ -36,6 +36,33 @@ impl Frame {
     }
 }
 
+/// Write an RGB8 NES picture as PNG, upscaled `scale` times through `filter`
+/// (scale 1 writes it as is).
+pub fn write_scaled_png(
+    path: impl AsRef<Path>,
+    rgb8: &[u8],
+    filter: crate::video::Filter,
+    scale: usize,
+) -> Result<(), String> {
+    let path = path.as_ref();
+    let mut packed = vec![0; WIDTH * HEIGHT];
+    crate::video::pack_rgb8(rgb8, &mut packed);
+    let mut scaler = crate::video::Scaler::new(filter);
+    let out = scaler.run(&packed, WIDTH, HEIGHT, scale);
+    let bytes: Vec<u8> = out.iter().flat_map(|&p| [(p >> 16) as u8, (p >> 8) as u8, p as u8]).collect();
+    let file = std::fs::File::create(path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    let mut encoder = png::Encoder::new(file, (WIDTH * scale) as u32, (HEIGHT * scale) as u32);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| format!("cannot write PNG header: {e}"))?;
+    writer
+        .write_image_data(&bytes)
+        .map_err(|e| format!("cannot write PNG pixels: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

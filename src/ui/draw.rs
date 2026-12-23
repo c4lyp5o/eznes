@@ -85,21 +85,26 @@ pub fn outline(fb: &mut Framebuffer, x: i32, y: i32, w: usize, h: usize, rgb: Rg
     fill(fb, x + w as i32 - 1, y, 1, h, rgb);
 }
 
+/// One pixel blended toward `rgb` by `alpha` (0..=255).
+#[inline]
+pub fn mix(p: Rgb, rgb: Rgb, alpha: u32) -> Rgb {
+    let a = alpha.min(255);
+    let ch = |s: u32| {
+        let (pc, cc) = ((p >> s) & 0xff, (rgb >> s) & 0xff);
+        ((pc * (255 - a) + cc * a) / 255) << s
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
 /// Blend a rectangle toward `rgb` by `alpha` (0..=255): a translucent panel
 /// over the game picture.
 pub fn shade(fb: &mut Framebuffer, x: i32, y: i32, w: usize, h: usize, rgb: Rgb, alpha: u32) {
     let (x0, y0) = (x.max(0) as usize, y.max(0) as usize);
     let x1 = (x + w as i32).clamp(0, fb.width() as i32) as usize;
     let y1 = (y + h as i32).clamp(0, fb.height() as i32) as usize;
-    let a = alpha.min(255);
     for py in y0..y1 {
         for px in x0..x1 {
-            let p = fb.pixel(px, py);
-            let mix = |s: u32| {
-                let (pc, cc) = ((p >> s) & 0xff, (rgb >> s) & 0xff);
-                ((pc * (255 - a) + cc * a) / 255) << s
-            };
-            fb.set_pixel(px, py, mix(16) | mix(8) | mix(0));
+            fb.set_pixel(px, py, mix(fb.pixel(px, py), rgb, alpha));
         }
     }
 }

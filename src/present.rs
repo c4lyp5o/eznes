@@ -1,19 +1,23 @@
 //! Optional window presenter. The default build is GUI-free.
 
 #[cfg(feature = "window")]
-use crate::frame::{Frame, HEIGHT, WIDTH};
+use crate::frame::{HEIGHT, WIDTH};
 use crate::machine::Machine;
+use crate::video::Filter;
+#[cfg(feature = "window")]
+use crate::video::Scaler;
 
 #[cfg(feature = "window")]
 pub struct WindowPresenter {
     window: minifb::Window,
-    buffer: Vec<u32>,
+    src: Vec<u32>,
+    scaler: Scaler,
     scale: u32,
 }
 
 #[cfg(feature = "window")]
 impl WindowPresenter {
-    pub fn new(title: &str, scale: u32) -> Result<Self, String> {
+    pub fn new(title: &str, scale: u32, filter: Filter) -> Result<Self, String> {
         let width = WIDTH * scale as usize;
         let height = HEIGHT * scale as usize;
         let mut window = minifb::Window::new(
@@ -29,30 +33,18 @@ impl WindowPresenter {
         .map_err(|e| format!("cannot open window: {e}"))?;
         // Pacing is done by `run_window`; presenting is limited there too.
         window.set_target_fps(0);
-        Ok(Self { window, buffer: vec![0; width * height], scale })
+        Ok(Self { window, src: vec![0; WIDTH * HEIGHT], scaler: Scaler::new(filter), scale })
     }
 
     pub fn is_open(&self) -> bool { self.window.is_open() }
 
-    pub fn present(&mut self, frame: &Frame) -> Result<(), String> {
+    /// Show an RGB8 NES picture, upscaled through the filter.
+    pub fn present(&mut self, rgb8: &[u8]) -> Result<(), String> {
         let scale = self.scale as usize;
-        let width = WIDTH * scale;
-        for y in 0..HEIGHT {
-            for x in 0..WIDTH {
-                let src = (y * WIDTH + x) * 3;
-                let rgb = ((frame.rgb[src] as u32) << 16)
-                    | ((frame.rgb[src + 1] as u32) << 8)
-                    | frame.rgb[src + 2] as u32;
-                for sy in 0..scale {
-                    let dst_row = (y * scale + sy) * width;
-                    for sx in 0..scale {
-                        self.buffer[dst_row + x * scale + sx] = rgb;
-                    }
-                }
-            }
-        }
+        crate::video::pack_rgb8(rgb8, &mut self.src);
+        let out = self.scaler.run(&self.src, WIDTH, HEIGHT, scale);
         self.window
-            .update_with_buffer(&self.buffer, width, HEIGHT * scale)
+            .update_with_buffer(out, WIDTH * scale, HEIGHT * scale)
             .map_err(|e| format!("window update failed: {e}"))?;
         Ok(())
     }
@@ -71,13 +63,14 @@ impl WindowPresenter {
     }
 }
 
-/// Run `frames` frames in a window, capped at `fps` (0 = no cap). The window
-/// is redrawn at most 60 times a second; faster caps run frames in between.
-pub fn run_window(machine: &mut Machine, frames: u64, scale: u32, fps: f64) -> Result<(), String> {
+/// Run `frames` frames in a window, capped at `fps` (0 = no cap), shown
+/// through `filter`. The window is redrawn at most 60 times a second; faster
+/// caps run frames in between.
+pub fn run_window(machine: &mut Machine, frames: u64, scale: u32, fps: f64, filter: Filter) -> Result<(), String> {
     #[cfg(feature = "window")]
     {
         use std::time::{Duration, Instant};
-        let mut window = WindowPresenter::new(&format!("eznes {}", env!("CARGO_PKG_VERSION")), scale)?;
+        let mut window = WindowPresenter::new(&format!("eznes {}", env!("CARGO_PKG_VERSION")), scale, filter)?;
         let mut pacer = crate::pace::Pacer::new(fps);
         let redraw = Duration::from_secs_f64(1.0 / 60.0);
         let mut drawn: Option<Instant> = None;
@@ -90,8 +83,7 @@ pub fn run_window(machine: &mut Machine, frames: u64, scale: u32, fps: f64) -> R
             machine.step_frame();
             pacer.ran(1);
             if i + 1 == frames || drawn.is_none_or(|t| t.elapsed() >= redraw) {
-                let frame = Frame { rgb: machine.frame_rgb.clone(), number: machine.ppu.frame };
-                window.present(&frame)?;
+                window.present(&machine.frame_rgb)?;
                 drawn = Some(Instant::now());
             }
         }
@@ -99,7 +91,7 @@ pub fn run_window(machine: &mut Machine, frames: u64, scale: u32, fps: f64) -> R
     }
     #[cfg(not(feature = "window"))]
     {
-        let _ = (machine, frames, scale, fps);
+        let _ = (machine, frames, scale, fps, filter);
         Err("this build has no window support; rebuild with `--features window`".into())
     }
 }

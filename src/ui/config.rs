@@ -18,6 +18,8 @@ pub struct Config {
     /// Frame-rate cap: one of [`FPS_CAPS`]; 60 is the NES's real speed and
     /// 0 is no cap.
     pub fps_cap: u32,
+    /// How the picture is upscaled.
+    pub filter: crate::video::Filter,
 }
 
 /// The caps the pause menu cycles through, in order.
@@ -47,6 +49,7 @@ impl Default for Config {
             status: true,
             sound: true,
             fps_cap: 60,
+            filter: crate::video::Filter::Nearest,
         }
     }
 }
@@ -117,6 +120,11 @@ impl Config {
                         _ => c.fps_cap,
                     }
                 }
+                "filter" => {
+                    if let Some(f) = crate::video::Filter::from_name(v) {
+                        c.filter = f;
+                    }
+                }
                 _ => {}
             }
         }
@@ -131,13 +139,14 @@ impl Config {
         };
         format!(
             "# eznes UI settings\nrom={}\nlast_dir={}\nscale={}\nstatus={}\n\
-             sound={}\nframe_cap={}\n",
+             sound={}\nframe_cap={}\nfilter={}\n",
             p(&self.rom),
             p(&self.last_dir),
             self.scale,
             u8::from(self.status),
             u8::from(self.sound),
-            self.fps_cap
+            self.fps_cap,
+            self.filter.name()
         )
     }
 
@@ -215,6 +224,7 @@ mod tests {
             status: false,
             sound: false,
             fps_cap: 0,
+            filter: crate::video::Filter::Fsr,
         };
         assert_eq!(Config::parse(&c.serialize()), c);
         let d = Config::parse("scale=3\nnonsense\nfoo=bar\nstatus=1");
@@ -236,5 +246,14 @@ mod tests {
         }
         assert_eq!(seen, FPS_CAPS);
         assert_eq!(c.fps_cap, 60);
+    }
+
+    #[test]
+    fn filter_round_trips_and_ignores_unknown_names() {
+        use crate::video::Filter;
+        assert_eq!(Config::parse("filter=xbr").filter, Filter::Xbr);
+        assert_eq!(Config::parse("filter=hq9x").filter, Filter::Nearest);
+        let c = Config { filter: Filter::Crt, ..Config::default() };
+        assert_eq!(Config::parse(&c.serialize()).filter, Filter::Crt);
     }
 }

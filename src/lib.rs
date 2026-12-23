@@ -14,6 +14,7 @@ pub mod pace;
 pub mod ppu;
 pub mod state;
 pub mod ui;
+pub mod video;
 
 // `present` is always compiled: headless builds return an explicit error from
 // `run_window`, and `--features window` enables the real presenter.

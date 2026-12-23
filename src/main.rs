@@ -47,7 +47,7 @@ fn run() -> Result<(), String> {
 
     if options.window {
         let fps = options.fps.unwrap_or(eznes::pace::NES_FPS);
-        eznes::present::run_window(&mut machine, options.frames, options.scale, fps)?;
+        eznes::present::run_window(&mut machine, options.frames, options.scale, fps, options.filter)?;
     } else {
         let mut pacer = eznes::pace::Pacer::new(options.fps.unwrap_or(0.0));
         for _ in 0..options.frames {
@@ -57,8 +57,7 @@ fn run() -> Result<(), String> {
         }
         if options.frames > 0
             && let Some(path) = &options.dump {
-                let frame = eznes::frame::Frame { rgb: machine.frame_rgb.clone(), number: machine.ppu.frame };
-                frame.write_png(path)?;
+                eznes::frame::write_scaled_png(path, &machine.frame_rgb, options.filter, options.dump_scale)?;
             }
     }
 

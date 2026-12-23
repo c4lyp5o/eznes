@@ -25,6 +25,10 @@ OPTIONS:
     --fps <N>           Frame-rate cap; 60.0988 is the NES's real speed and 0
                         is no cap (default: no cap headless, real speed with
                         --window)
+    --filter <NAME>     Picture filter: nearest, scale2x, xbr, fsr or crt
+                        (used by --window and by --dump with --dump-scale)
+    --dump-scale <N>    Upscale the --dump picture 1, 2, 4 or 8 times
+                        through --filter (default 1)
     --quiet             Suppress progress output
 ";
 
@@ -44,6 +48,8 @@ pub struct Options {
     pub quiet: bool,
     /// `--fps`, if given (0 = no cap).
     pub fps: Option<f64>,
+    pub filter: crate::video::Filter,
+    pub dump_scale: usize,
 }
 
 impl Options {
@@ -61,6 +67,8 @@ impl Options {
         let mut load_ram = None;
         let mut quiet = false;
         let mut fps = None;
+        let mut filter = crate::video::Filter::Nearest;
+        let mut dump_scale = 1usize;
         let mut iter = args.into_iter();
         while let Some(arg) = iter.next() {
             let mut need = |name: &str| -> Result<String, String> {
@@ -91,6 +99,20 @@ impl Options {
                 "--save-ram" => save_ram = Some(PathBuf::from(need("--save-ram")?)),
                 "--load-ram" => load_ram = Some(PathBuf::from(need("--load-ram")?)),
                 "--quiet" => quiet = true,
+                "--filter" => {
+                    let v = need("--filter")?;
+                    filter = crate::video::Filter::from_name(&v).ok_or_else(|| {
+                        format!("unknown filter {v:?}; use nearest, scale2x, xbr, fsr or crt")
+                    })?;
+                }
+                "--dump-scale" => {
+                    dump_scale = need("--dump-scale")?
+                        .parse()
+                        .map_err(|_| "--dump-scale must be a number".to_string())?;
+                    if !matches!(dump_scale, 1 | 2 | 4 | 8) {
+                        return Err("--dump-scale must be 1, 2, 4 or 8".into());
+                    }
+                }
                 "--fps" => {
                     let v: f64 = need("--fps")?
                         .parse()
@@ -121,6 +143,8 @@ impl Options {
             load_ram,
             quiet,
             fps,
+            filter,
+            dump_scale,
         })
     }
 }

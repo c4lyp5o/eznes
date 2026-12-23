@@ -38,6 +38,9 @@ pub struct Menu {
     scroll: usize,
     /// Visible rows; set by the layout when drawn.
     rows: usize,
+    /// The panel is at least this wide (pixels), so it does not change size
+    /// as item labels do.
+    pub min_width: usize,
     /// Last drawn geometry, for mouse hit tests: (x, y, w, row height).
     geom: (i32, i32, usize, usize),
 }
@@ -51,6 +54,7 @@ impl Menu {
             highlight: true,
             scroll: 0,
             rows: 10,
+            min_width: 0,
             geom: (0, 0, 0, 1),
         }
     }
@@ -129,7 +133,8 @@ impl Menu {
             .map(|s| draw::text_width(s, scale))
             .chain([draw::text_width(&self.title, scale)])
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(self.min_width);
         let w = (widest + 8 * scale * 4).min(fb.width() - 16);
         self.rows = max_rows.min(self.items.len()).max(1);
         let h = lh * (self.rows + 2) + 4 * scale;
