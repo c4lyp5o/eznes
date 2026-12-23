@@ -29,7 +29,7 @@ First release.
   `.zip` only) and a pause menu, all usable by keyboard, mouse or gamepad.
 - Picture filters: sharp pixels, Scale2x, xBR, AMD FidelityFX FSR 1 (EASU
   + RCAS, ported to the CPU), a CRT look and NTSC composite. Choose under
-  Picture in the menus or with F2.
+  Filter in the menus or with F2.
 - Rewind: hold R (or LB on a pad) to go back up to 15 seconds.
 - Hold Tab (or RB) to fast-forward; F5/F9 quick save/load; four save-state
   slots per game; F12 screenshot; P pause.

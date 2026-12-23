@@ -315,14 +315,20 @@ impl Browser {
         }
     }
 
+    /// A full-width panel of the folder, with a key hint underneath.
     pub fn draw(&mut self, fb: &mut Framebuffer, scale: usize) {
         self.menu.title = draw::ellipsize(
             &self.dir.display().to_string(),
             fb.width() - 64 * scale,
             scale,
         );
-        let rows = (fb.height() / draw::line_height(scale)).saturating_sub(5);
+        // As wide as the window allows: file names are long.
+        self.menu.min_width = fb.width();
+        let rows = (fb.height() / draw::line_height(scale)).saturating_sub(6);
         self.menu.draw(fb, rows, scale, false);
+        let hint = "Enter open   Backspace up a folder   Esc back";
+        let hw = draw::text_width(hint, 1) as i32;
+        draw::text(fb, (fb.width() as i32 - hw) / 2, fb.height() as i32 - 20, hint, color::DIM, 1);
     }
 }
 

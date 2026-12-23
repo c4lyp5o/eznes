@@ -60,7 +60,7 @@ and `--fps` apply). `eznes --help` lists every option.
 | Tab (hold) | Fast-forward |
 | R (hold) | Rewind (up to 15 seconds) |
 | F5 / F9 | Quick save / quick load (slot 1) |
-| F2 | Next picture filter |
+| F2 | Next filter |
 | F12 | Screenshot |
 | Esc or P | Pause menu |
 
@@ -82,9 +82,9 @@ exit) and screenshots in `screens/`, under `%LOCALAPPDATA%\eznes` on Windows and
 
 ## Picture filters
 
-Pick one under **Picture** in the pause menu (or press F2). From window scale
-2 up, the game is filtered at four times its size while menus and text stay
-crisp.
+Pick one under **Filter** in the launcher or pause menu (or press F2). From
+the 1024x960 window size up, the game is filtered at four times its size
+while menus and text stay crisp.
 
 | Filter | What it does |
 | --- | --- |

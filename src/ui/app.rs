@@ -166,6 +166,11 @@ fn pad_from_keys(win: &Window) -> u8 {
         .fold(0u8, |b, (_, bit)| b | bit)
 }
 
+/// The window's size at `scale`: the UI is drawn at twice the NES picture.
+fn size_label(scale: u32) -> String {
+    format!("Window size: {}x{}", W * scale as usize, H * scale as usize)
+}
+
 fn cap_label(cap: u32) -> String {
     match cap {
         0 => "off".into(),
@@ -269,8 +274,8 @@ impl App {
         }
         items.extend([
             ("Load state...".into(), Launch::LoadState),
-            (format!("Window scale: {}x", self.cfg.scale), Launch::Scale),
-            (format!("Picture: {}", self.cfg.filter.label()), Launch::Picture),
+            (size_label(self.cfg.scale), Launch::Scale),
+            (format!("Filter: {}", self.cfg.filter.label()), Launch::Picture),
             ("Controls".into(), Launch::Controls),
             ("Quit".into(), Launch::Quit),
         ]);
@@ -295,8 +300,8 @@ impl App {
             status.into(),
             format!("Sound: {sound}"),
             format!("FPS cap: {cap}"),
-            format!("Window scale: {}x", self.cfg.scale),
-            format!("Picture: {}", self.cfg.filter.label()),
+            size_label(self.cfg.scale),
+            format!("Filter: {}", self.cfg.filter.label()),
             "Controls".into(),
             "Back to launcher".into(),
         ]);
@@ -486,11 +491,13 @@ impl App {
         let _ = self.cfg.save();
     }
 
+    /// 1, 2, 4, then back to 1. (8 is still accepted from settings files,
+    /// but at 4096x3840 no screen shows it, so the menu does not offer it.)
     fn next_scale(&self) -> u32 {
         match self.cfg.scale {
             1 => 2,
             2 => 4,
-            _ => 8,
+            _ => 1,
         }
     }
 
@@ -565,9 +572,12 @@ impl App {
         } else if self.fast {
             ">> fast-forward".into()
         } else {
-            format!("cap {}", cap_label(self.cfg.fps_cap))
+            match self.cfg.fps_cap {
+                0 => "no cap".into(),
+                n => format!("cap {n}"),
+            }
         };
-        let s = format!("{} frames   {:.1} fps ({cap})   Esc: menu", m.frames_run, self.speed);
+        let s = format!("{} frames   {:.1} fps   {cap}   Esc: menu", m.frames_run, self.speed);
         draw::text(&mut self.fb, 6, y, &s, color::TEXT, scale);
     }
 
@@ -613,9 +623,10 @@ impl App {
             .chain([String::new()])
             .chain(pad::HOTKEYS.iter().map(|s| s.to_string()))
             .collect();
+        let rows = lines.len();
         let mut m = Menu::new("Controls (any key closes)", lines);
         m.highlight = false;
-        m.draw(&mut self.fb, 12, 2, true);
+        m.draw(&mut self.fb, rows, 2, true);
     }
 
     fn mouse(&mut self) -> Option<(i32, i32, bool)> {
@@ -847,7 +858,7 @@ impl App {
                     }
                     Pick::None => {
                         draw::fill(&mut self.fb, 0, 0, W, H, color::BG);
-                        b.draw(&mut self.fb, 1);
+                        b.draw(&mut self.fb, 2);
                         Screen::Browse(b)
                     }
                 }
@@ -867,7 +878,7 @@ impl App {
                 }
                 if filter {
                     self.next_filter();
-                    self.toast(format!("Picture: {}", self.cfg.filter.label()));
+                    self.toast(format!("Filter: {}", self.cfg.filter.label()));
                 }
                 if self.win.is_key_pressed(Key::Escape, KeyRepeat::No)
                     || self.win.is_key_pressed(Key::P, KeyRepeat::No)

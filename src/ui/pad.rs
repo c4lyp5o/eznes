@@ -88,7 +88,7 @@ pub const HOTKEYS: &[&str] = &[
     "Tab       Fast-forward (hold)",
     "R         Rewind (hold)",
     "F5 / F9   Quick save / load",
-    "F2        Next picture filter",
+    "F2        Next filter",
     "F12       Screenshot",
     "Esc / P   Pause menu",
     "Pad: Back+Start menu, LB/RB rewind/fast",
