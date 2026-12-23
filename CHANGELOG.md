@@ -12,6 +12,10 @@
 - Frame-rate cap: 60 (real speed), 120, 240, 30 or off, in the pause menu
   and as `--fps`.
 - DMC channel: sampled drums and voices now play.
+- Mappers 7 (AxROM), 9 (MMC2), 10 (MMC4), 11 (Color Dreams), 34 (BNROM,
+  NINA-001), 66 (GxROM) and 71 (Camerica).
+- NES 2.0 headers load; old dumps with junk in header bytes 12-15
+  ("DiskDude!") get the right mapper.
 - Every unofficial 6502 opcode. A game that used one used to stop the
   emulator.
 
@@ -39,6 +43,7 @@
   rendering and for sprites at Y=239.
 - The front end now keeps games' battery-backed saves (`saves/<rom>.sav`).
   They used to be lost on exit.
+- Four-screen carts had only two nametables.
 - The Controls screen no longer closes the window.
 - The pause menu keeps its width as labels change.
 

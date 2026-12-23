@@ -97,9 +97,12 @@ machine the heaviest (FSR) takes about 13 ms per frame and xBR about 7 ms.
 - **APU**: both pulse channels, triangle, noise and DMC (sampled sound),
   the exact frame sequencer in both modes, frame and DMC IRQs, and the
   console's output filters.
-- **Mappers**: 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM) and 4 (MMC3, with a
-  scanline IRQ clocked by PPU A12 like the hardware). Other mappers are
-  refused at load time with a clear message.
+- **Mappers**: 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3, with a
+  scanline IRQ clocked by PPU A12 like the hardware), 7 (AxROM), 9 (MMC2),
+  10 (MMC4), 11 (Color Dreams), 34 (BNROM and NINA-001), 66 (GxROM) and
+  71 (Camerica). Together these cover most of the licensed library. Other
+  mappers are refused at load time with a clear message.
+- **ROM images**: iNES and NES 2.0 headers; four-screen nametables.
 - **Battery RAM**: saved and loaded with the game.
 
 ### Test ROM results

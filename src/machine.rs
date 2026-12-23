@@ -381,7 +381,7 @@ impl Machine {
             other => return Err(format!("state: bad mirroring {other}")),
         };
         self.sample_clock = f64::from_bits(r.u64()?);
-        self.cart.load(&mut r)?;
+        self.cart.load(&mut r, with_dmc)?;
         self.frame_rgb.copy_from_slice(r.bytes(WIDTH * HEIGHT * 3)?);
         r.finish()
     }

@@ -56,7 +56,8 @@ adds the optional `minifb` presenter.
 
 ## Scope
 
-Mappers 0, 1, 2, 3 and 4 are implemented. Other mappers fail at load time with
+Mappers 0, 1, 2, 3, 4, 7, 9, 10, 11, 34, 66 and 71 are implemented
+(`cartridge::MAPPERS`). Other mappers fail at load time with
 an explicit message rather than silently running the wrong banks. Decimal mode
 is disabled, as it is on the NES 2A03. Audio is mono. Timing finer than one
 CPU instruction (interrupt polling, dummy reads, DMC DMA stalls) is not

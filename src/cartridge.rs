@@ -1,4 +1,6 @@
-//! iNES cartridge images and the first five mapper families.
+//! iNES cartridge images and their mappers: NROM (0), MMC1 (1), UxROM (2),
+//! CNROM (3), MMC3 (4), AxROM (7), MMC2 (9), MMC4 (10), Color Dreams (11),
+//! BNROM / NINA-001 (34), GxROM (66) and Camerica (71).
 //!
 //! The cartridge owns PRG/CHR storage and mapper registers. The PPU reaches CHR
 //! through [`ChrBus`], so bank switches affect pattern reads immediately.
@@ -12,6 +14,26 @@ const PRG_16K: usize = 16 * 1024;
 const PRG_8K: usize = 8 * 1024;
 const CHR_4K: usize = 4 * 1024;
 const CHR_8K: usize = 8 * 1024;
+const PRG_32K: usize = 32 * 1024;
+
+/// The mappers [`Cartridge::from_ines`] accepts.
+pub const MAPPERS: [u8; 12] = [0, 1, 2, 3, 4, 7, 9, 10, 11, 34, 66, 71];
+
+/// A NES 2.0 ROM size: `lsb` units with the high nibble `msb`, or, when
+/// `msb` is $F, `lsb` as an exponent and multiplier.
+fn nes2_rom_size(lsb: u8, msb: u8, unit: usize) -> Result<usize, String> {
+    if msb == 0x0f {
+        let exponent = (lsb >> 2) as u32;
+        let multiplier = (lsb & 3) as usize * 2 + 1;
+        1usize
+            .checked_shl(exponent)
+            .filter(|_| exponent < 30)
+            .map(|v| v * multiplier)
+            .ok_or_else(|| "NES 2.0 ROM size is too large".into())
+    } else {
+        Ok(((msb as usize) << 8 | lsb as usize) * unit)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Cartridge {
@@ -33,9 +55,17 @@ pub struct Cartridge {
     mmc1_chr1: u8,
     mmc1_prg: u8,
 
-    // UxROM and CNROM bank registers.
+    // The PRG and CHR bank registers of the simpler boards: UxROM, CNROM,
+    // AxROM, BNROM, GxROM, Color Dreams, Camerica, and MMC2/MMC4's PRG.
     uxrom_prg_bank: u8,
     cnrom_chr_bank: u8,
+    /// 4 KiB CHR banks. MMC2/MMC4: $0000 for latch $FD and $FE, then $1000
+    /// for $FD and $FE. NINA-001: $0000 and $1000.
+    chr4k: [u8; 4],
+    /// MMC2/MMC4 latches for $0000 and $1000: 0 = $FD, 1 = $FE.
+    chr_latch: [u8; 2],
+    /// MMC2 or MMC4: CHR reads may flip a latch.
+    has_chr_latch: bool,
 
     // MMC3 bank and interrupt registers.
     mmc3_select: u8,
@@ -63,12 +93,19 @@ impl Cartridge {
         if bytes.len() < 16 || bytes[0..4] != *b"NES\x1a" {
             return Err("not an iNES image: missing NES\\x1a header".into());
         }
-        if bytes[7] & 0x0c == 0x08 {
-            return Err("NES 2.0 headers are not supported yet; convert to iNES".into());
-        }
+        // NES 2.0 extends iNES in bytes 8-15; older dumps sometimes have
+        // junk there ("DiskDude!"), so their mapper's high nibble is junk.
+        let nes2 = bytes[7] & 0x0c == 0x08;
+        let junk_tail = !nes2 && bytes[12..16].iter().any(|&b| b != 0);
 
-        let prg_len = bytes[4] as usize * PRG_16K;
-        let chr_len = bytes[5] as usize * CHR_8K;
+        let (prg_len, chr_len) = if nes2 {
+            (
+                nes2_rom_size(bytes[4], bytes[9] & 0x0f, PRG_16K)?,
+                nes2_rom_size(bytes[5], bytes[9] >> 4, CHR_8K)?,
+            )
+        } else {
+            (bytes[4] as usize * PRG_16K, bytes[5] as usize * CHR_8K)
+        };
         if prg_len == 0 {
             return Err("iNES image has no PRG ROM".into());
         }
@@ -83,16 +120,19 @@ impl Cartridge {
         }
 
         let flags6 = bytes[6];
-        let flags7 = bytes[7];
-        let mapper = (flags6 >> 4) | (flags7 & 0xf0);
-        if !matches!(mapper, 0..=4) {
+        let flags7 = if junk_tail { 0 } else { bytes[7] };
+        let mapper = (flags6 >> 4) as u16 | (flags7 & 0xf0) as u16 | if nes2 { (bytes[8] as u16 & 0x0f) << 8 } else { 0 };
+        let Some(mapper) = u8::try_from(mapper).ok().filter(|m| MAPPERS.contains(m)) else {
             return Err(format!("mapper {mapper} is not implemented"));
-        }
+        };
 
         let prg_rom = bytes[prg_start..prg_start + prg_len].to_vec();
         let chr_is_ram = chr_len == 0;
         let chr_rom = if chr_is_ram {
-            vec![0; CHR_8K]
+            // NES 2.0 states the CHR RAM size (64 << n bytes); iNES means 8 KiB.
+            let shift = bytes[11] & 0x0f;
+            let ram = if nes2 && shift > 0 { 64usize << shift } else { CHR_8K };
+            vec![0; ram.clamp(CHR_8K, 32 * 1024)]
         } else {
             bytes[prg_start + prg_len..expected].to_vec()
         };
@@ -122,6 +162,9 @@ impl Cartridge {
             mmc1_prg: 0,
             uxrom_prg_bank: 0,
             cnrom_chr_bank: 0,
+            chr4k: [0; 4],
+            chr_latch: [1; 2],
+            has_chr_latch: matches!(mapper, 9 | 10),
             mmc3_select: 0,
             mmc3_banks: [0; 8],
             mmc3_prg_mode: false,
@@ -226,6 +269,27 @@ impl Cartridge {
                 }
             }
             4 => self.mmc3_prg_index(offset),
+            // One switchable 32 KiB bank.
+            7 | 11 | 34 | 66 => Self::wrap_index(self.uxrom_prg_bank as usize * PRG_32K, self.prg_len()) + offset,
+            // 8 KiB switchable at $8000, the last three fixed.
+            9 => {
+                let banks = (self.prg_len() / PRG_8K).max(1);
+                let bank = if offset < PRG_8K {
+                    Self::wrap_index(self.uxrom_prg_bank as usize, banks)
+                } else {
+                    banks.saturating_sub(4 - offset / PRG_8K)
+                };
+                bank * PRG_8K + offset % PRG_8K
+            }
+            // 16 KiB switchable at $8000, the last fixed (as UxROM).
+            10 | 71 => {
+                let banks = (self.prg_len() / PRG_16K).max(1);
+                if offset < PRG_16K {
+                    Self::wrap_index(self.uxrom_prg_bank as usize * PRG_16K, self.prg_len()) + offset
+                } else {
+                    (banks - 1) * PRG_16K + (offset - PRG_16K)
+                }
+            }
             _ => offset,
         };
         Self::wrap_index(index, self.prg_len())
@@ -282,6 +346,15 @@ impl Cartridge {
                     let index = (addr as usize - 0x6000) & (PRG_8K - 1);
                     self.prg_ram[index] = value;
                 }
+                // NINA-001 (mapper 34 with CHR ROM) has its registers here.
+                if self.mapper == 34 && !self.chr_is_ram && addr >= 0x7ffd {
+                    match addr {
+                        0x7ffd => self.uxrom_prg_bank = value & 1,
+                        0x7ffe => self.chr4k[0] = value & 0x0f,
+                        _ => self.chr4k[1] = value & 0x0f,
+                    }
+                    self.update_maps();
+                }
             }
             0x8000..=0xffff => {
                 match self.mapper {
@@ -289,6 +362,29 @@ impl Cartridge {
                     2 => self.uxrom_prg_bank = value,
                     3 => self.cnrom_chr_bank = value,
                     4 => self.mmc3_write(addr, value),
+                    7 => {
+                        self.uxrom_prg_bank = value & 0x0f;
+                        self.mirroring = if value & 0x10 != 0 { Mirroring::OneScreenHigh } else { Mirroring::OneScreenLow };
+                    }
+                    9 | 10 => self.mmc2_write(addr, value),
+                    11 => {
+                        self.uxrom_prg_bank = value & 0x03;
+                        self.cnrom_chr_bank = value >> 4;
+                    }
+                    34 if self.chr_is_ram => self.uxrom_prg_bank = value,
+                    66 => {
+                        self.uxrom_prg_bank = (value >> 4) & 0x03;
+                        self.cnrom_chr_bank = value & 0x03;
+                    }
+                    71 => match addr {
+                        // Fire Hawk's board (BF9097) selects one-screen
+                        // mirroring here; the others ignore it.
+                        0x9000..=0x9fff => {
+                            self.mirroring = if value & 0x10 != 0 { Mirroring::OneScreenHigh } else { Mirroring::OneScreenLow };
+                        }
+                        0xc000..=0xffff => self.uxrom_prg_bank = value,
+                        _ => return,
+                    },
                     _ => return,
                 }
                 self.update_maps();
@@ -343,6 +439,39 @@ impl Cartridge {
         };
     }
 
+    /// MMC2 and MMC4 registers, by the top four address bits.
+    fn mmc2_write(&mut self, addr: u16, value: u8) {
+        match addr >> 12 {
+            0xa => self.uxrom_prg_bank = value & 0x0f,
+            0xb..=0xe => self.chr4k[(addr >> 12) as usize - 0xb] = value & 0x1f,
+            0xf => {
+                self.mirroring = if value & 1 != 0 { Mirroring::Horizontal } else { Mirroring::Vertical };
+            }
+            _ => {}
+        }
+    }
+
+    /// MMC2/MMC4: fetching tile $FD or $FE's pattern flips a CHR latch,
+    /// which picks the bank for later fetches. MMC2's $0000 latch reacts
+    /// to one address only, its $1000 latch (and both of MMC4's) to a row
+    /// of eight.
+    #[inline(never)]
+    fn chr_latch_read(&mut self, addr: u16) {
+        let (half, latch) = match addr {
+            0x0fd8 => (0, 0),
+            0x0fe8 => (0, 1),
+            0x0fd9..=0x0fdf if self.mapper == 10 => (0, 0),
+            0x0fe9..=0x0fef if self.mapper == 10 => (0, 1),
+            0x1fd8..=0x1fdf => (1, 0),
+            0x1fe8..=0x1fef => (1, 1),
+            _ => return,
+        };
+        if self.chr_latch[half] != latch {
+            self.chr_latch[half] = latch;
+            self.update_maps();
+        }
+    }
+
     fn mmc3_write(&mut self, addr: u16, value: u8) {
         match addr {
             0x8000..=0x9fff if addr & 1 == 0 => {
@@ -384,6 +513,13 @@ impl Cartridge {
             2 => offset, // UxROM boards normally use CHR RAM.
             3 => Self::wrap_index(self.cnrom_chr_bank as usize * CHR_8K + offset, self.chr_len()),
             4 => self.mmc3_chr_index(offset),
+            11 | 66 => self.cnrom_chr_bank as usize * CHR_8K + offset,
+            9 | 10 => {
+                let half = offset / CHR_4K;
+                let bank = self.chr4k[half * 2 + self.chr_latch[half] as usize];
+                bank as usize * CHR_4K + offset % CHR_4K
+            }
+            34 if !self.chr_is_ram => self.chr4k[offset / CHR_4K] as usize * CHR_4K + offset % CHR_4K,
             _ => offset,
         };
         Self::wrap_index(index, self.chr_len())
@@ -528,9 +664,13 @@ impl Cartridge {
         w.bool(self.mmc3_irq_enable);
         w.bool(self.mmc3_a12_high);
         w.bool(self.irq);
+        w.bytes(&self.chr4k);
+        w.bytes(&self.chr_latch);
     }
 
-    pub fn load(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
+    /// Load a state; `v3` is false for format 2, which predates the
+    /// 4 KiB CHR registers (and so the mappers that need them).
+    pub fn load(&mut self, r: &mut crate::state::Reader, v3: bool) -> Result<(), String> {
         let ram_len = self.prg_ram.len();
         let ram = r.bytes(ram_len)?;
         self.prg_ram.copy_from_slice(ram);
@@ -571,6 +711,14 @@ impl Cartridge {
         self.mmc3_irq_enable = r.bool()?;
         self.mmc3_a12_high = r.bool()?;
         self.irq = r.bool()?;
+        if v3 {
+            self.chr4k.copy_from_slice(r.bytes(4)?);
+            let latch = r.bytes(2)?;
+            if latch.iter().any(|&l| l > 1) {
+                return Err("state: bad CHR latch".into());
+            }
+            self.chr_latch.copy_from_slice(latch);
+        }
         self.update_maps();
         Ok(())
     }
@@ -579,7 +727,12 @@ impl Cartridge {
 impl ChrBus for Cartridge {
     #[inline]
     fn read_chr(&mut self, addr: u16) -> u8 {
-        Cartridge::read_chr(self, addr)
+        let value = Cartridge::read_chr(self, addr);
+        // Tiles $FD/$FE sit at $xFD0-$xFEF, inside $xFC0-$xFFF.
+        if self.has_chr_latch && addr & 0x0fc0 == 0x0fc0 {
+            self.chr_latch_read(addr);
+        }
+        value
     }
 
     #[inline]
@@ -633,7 +786,10 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        for (mapper, prg, chr) in [(0, 1, 1), (0, 2, 1), (1, 8, 4), (1, 16, 0), (2, 8, 0), (3, 2, 4), (4, 16, 16), (4, 8, 1)] {
+        for (mapper, prg, chr) in [
+            (0, 1, 1), (0, 2, 1), (1, 8, 4), (1, 16, 0), (2, 8, 0), (3, 2, 4), (4, 16, 16), (4, 8, 1),
+            (7, 8, 0), (9, 8, 16), (10, 8, 8), (11, 4, 4), (34, 8, 0), (34, 4, 2), (66, 4, 4), (71, 8, 0),
+        ] {
             let mut cart = Cartridge::from_ines(&image(mapper, prg, chr)).unwrap();
             for _ in 0..500 {
                 let r = rand();
@@ -725,6 +881,110 @@ mod tests {
         cart.clock_a12(false);
         cart.clock_a12(true); // next edge: 1 -> 0, IRQ
         assert!(cart.irq_pending());
+    }
+
+    /// A cart whose every PRG byte is its 8 KiB bank number and every CHR
+    /// byte its 1 KiB bank number.
+    fn numbered(mapper: u8, prg_banks: usize, chr_banks: usize) -> Cartridge {
+        let mut bytes = image(mapper, prg_banks, chr_banks);
+        for (i, b) in bytes[16..16 + prg_banks * PRG_16K].iter_mut().enumerate() {
+            *b = (i / PRG_8K) as u8;
+        }
+        for (i, b) in bytes[16 + prg_banks * PRG_16K..].iter_mut().enumerate() {
+            *b = (i / 0x400) as u8;
+        }
+        Cartridge::from_ines(&bytes).unwrap()
+    }
+
+    #[test]
+    fn axrom_switches_32k_and_one_screen_mirroring() {
+        let mut cart = numbered(7, 8, 0);
+        cart.write_prg(0x8000, 0x12);
+        assert_eq!(cart.read_prg(0x8000), 8);
+        assert_eq!(cart.read_prg(0xe000), 11);
+        assert_eq!(cart.mirroring, Mirroring::OneScreenHigh);
+        cart.write_prg(0x8000, 0x00);
+        assert_eq!(cart.mirroring, Mirroring::OneScreenLow);
+    }
+
+    #[test]
+    fn gxrom_and_color_dreams_switch_prg_and_chr() {
+        let mut cart = numbered(66, 8, 4);
+        cart.write_prg(0x8000, 0x21);
+        assert_eq!(cart.read_prg(0x8000), 8);
+        assert_eq!(cart.read_chr(0x0000), 8);
+        let mut cart = numbered(11, 8, 4);
+        cart.write_prg(0x8000, 0x31);
+        assert_eq!(cart.read_prg(0xa000), 5);
+        assert_eq!(cart.read_chr(0x1c00), 31);
+    }
+
+    #[test]
+    fn camerica_and_mmc4_switch_16k_with_the_last_fixed() {
+        for mapper in [71, 10] {
+            let mut cart = numbered(mapper, 8, if mapper == 10 { 4 } else { 0 });
+            let reg = if mapper == 71 { 0xc000 } else { 0xa000 };
+            cart.write_prg(reg, 3);
+            assert_eq!(cart.read_prg(0x8000), 6, "mapper {mapper}");
+            assert_eq!(cart.read_prg(0xc000), 14, "mapper {mapper}");
+        }
+    }
+
+    #[test]
+    fn bnrom_and_nina_001() {
+        let mut cart = numbered(34, 8, 0);
+        cart.write_prg(0x8000, 2);
+        assert_eq!(cart.read_prg(0x8000), 8);
+        let mut cart = numbered(34, 4, 2);
+        cart.write_prg(0x7ffd, 1);
+        cart.write_prg(0x7ffe, 2);
+        cart.write_prg(0x7fff, 3);
+        assert_eq!(cart.read_prg(0x8000), 4);
+        assert_eq!(cart.read_chr(0x0000), 8);
+        assert_eq!(cart.read_chr(0x1000), 12);
+    }
+
+    #[test]
+    fn mmc2_latches_on_tiles_fd_and_fe() {
+        let mut cart = numbered(9, 8, 16);
+        cart.write_prg(0xa000, 5);
+        assert_eq!(cart.read_prg(0x8000), 5);
+        assert_eq!(cart.read_prg(0xa000), 13, "last three 8 KiB banks fixed");
+        // $0000: bank 1 for $FD, 2 for $FE; $1000: 3 and 4.
+        for (addr, bank) in [(0xb000, 1), (0xc000, 2), (0xd000, 3), (0xe000, 4)] {
+            cart.write_prg(addr, bank);
+        }
+        // Latches start at $FE.
+        assert_eq!(ChrBus::read_chr(&mut cart, 0x0000), 8);
+        assert_eq!(ChrBus::read_chr(&mut cart, 0x1000), 16);
+        // MMC2's $0000 latch reacts to $0FD8 only; the read itself still
+        // comes from the old bank.
+        ChrBus::read_chr(&mut cart, 0x0fd9);
+        assert_eq!(ChrBus::read_chr(&mut cart, 0x0000), 8);
+        assert_eq!(ChrBus::read_chr(&mut cart, 0x0fd8), 8 + 3);
+        assert_eq!(ChrBus::read_chr(&mut cart, 0x0000), 4);
+        ChrBus::read_chr(&mut cart, 0x1fdd);
+        assert_eq!(ChrBus::read_chr(&mut cart, 0x1000), 12);
+        cart.write_prg(0xf000, 1);
+        assert_eq!(cart.mirroring, Mirroring::Horizontal);
+    }
+
+    #[test]
+    fn reads_nes2_headers_and_ignores_junk_tails() {
+        // NES 2.0: mapper 7 with the high mapper nibble in byte 8 zero.
+        let mut bytes = image(7, 2, 0);
+        bytes[7] |= 0x08;
+        let cart = Cartridge::from_ines(&bytes).unwrap();
+        assert_eq!((cart.mapper, cart.prg_rom.len()), (7, 2 * PRG_16K));
+        // Mapper 263 does not fit.
+        bytes[8] = 0x01;
+        assert!(Cartridge::from_ines(&bytes).is_err());
+        // Exponent form: 2^15 * 1 = 32 KiB.
+        assert_eq!(nes2_rom_size(15 << 2, 0x0f, PRG_16K), Ok(PRG_32K));
+        // iNES with "DiskDude!" in bytes 7-15: mapper 2, not $42.
+        let mut bytes = image(2, 2, 0);
+        bytes[7..16].copy_from_slice(b"DiskDude!");
+        assert_eq!(Cartridge::from_ines(&bytes).unwrap().mapper, 2);
     }
 
     #[test]

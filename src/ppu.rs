@@ -282,7 +282,8 @@ impl Ppu {
             Mirroring::OneScreenHigh => 1,
             Mirroring::FourScreen => index,
         };
-        (table & 1) * 0x400 + (addr as usize & 0x3ff)
+        // `ciram` has room for four tables; only four-screen carts use 2-3.
+        table * 0x400 + (addr as usize & 0x3ff)
     }
 
     fn palette_index(addr: u16) -> usize {
