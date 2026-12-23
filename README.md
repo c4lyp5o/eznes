@@ -50,6 +50,42 @@ uninterrupted run:
 `--window` opens a plain game window without the UI (`--scale`, `--filter`
 and `--fps` apply). `eznes --help` lists every option.
 
+## Android
+
+Each release has an APK (`eznes-vX.Y.Z-android.apk`, arm64 phones and
+x86_64 emulators, Android 8.0 or newer). Install it from the phone's
+browser or with `adb install`.
+
+- **Games:** tap *Open a ROM file...* and choose a `.nes` or `.zip`. The
+  app keeps a copy, so the game stays in the list. The newest game played
+  is first.
+- **Playing:** touch D-pad, A, B, Select and Start (sliding between A and B
+  presses both). A Bluetooth or USB gamepad works too, and the touch
+  controls hide while it is in use. *Menu* (or a pad's Back button) pauses.
+- **Pause menu:** save and load a state, reset, choose another game, the
+  picture filter, sound on or off.
+- Leaving the app keeps your place. The next launch carries on where you
+  were. Battery saves are written as you play.
+
+Building it needs the Android SDK with NDK 27, JDK 17 or newer, Gradle 8.14
+and [cargo-ndk](https://github.com/bbqsrc/cargo-ndk):
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo install cargo-ndk
+cd android && gradle assembleRelease   # app/build/outputs/apk/release/
+```
+
+The app logic (touch layout, menus, saves) is plain Rust in `android/src`
+and its tests run on any computer: `cd android && cargo test`.
+
+Release APKs are signed with your key if `android/keystore.properties`
+exists (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`), or in CI
+from the secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_STORE_PASSWORD`,
+`ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. Without them the APK is
+signed with a debug key. It installs fine, but a later release signed with a
+different key cannot update it in place.
+
 ## Keys
 
 | Key | In game |

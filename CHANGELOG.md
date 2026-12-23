@@ -39,6 +39,14 @@ First release.
 - Games' battery-backed saves are kept in `saves/<rom>.sav`.
 - Sound through WASAPI on Windows and the desktop's own player on Linux.
 
+### Android
+
+- An APK for phones (arm64) and emulators (x86_64), Android 8.0 or newer.
+- Touch controls laid out for portrait and landscape, or a gamepad.
+- Games picked with the system file picker and kept in a list. Pause menu
+  with save states, reset, the picture filters and sound. Your place is
+  kept when the app is left.
+
 ### Headless
 
 - Run a ROM for N frames and write a PNG (optionally upscaled through a

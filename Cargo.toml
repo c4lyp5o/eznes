@@ -32,9 +32,16 @@ version = "0.18"
 optional = true
 default-features = false
 
+# Sound on Android (the `android/` app turns this on).
+[target.'cfg(target_os = "android")'.dependencies.cpal]
+version = "0.18"
+optional = true
+default-features = false
+
 [features]
 default = []
 window = ["dep:minifb", "dep:cpal"]
+android = ["dep:cpal"]
 
 [profile.release]
 opt-level = 3

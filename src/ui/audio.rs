@@ -184,7 +184,11 @@ impl Sound {
     }
 }
 
-#[cfg(not(any(target_os = "linux", all(windows, feature = "window"))))]
+#[cfg(not(any(
+    target_os = "linux",
+    all(windows, feature = "window"),
+    all(target_os = "android", feature = "android")
+)))]
 mod device {
     use super::*;
 
@@ -332,7 +336,8 @@ mod device {
     }
 }
 
-#[cfg(all(windows, feature = "window"))]
+// cpal: WASAPI on Windows, AAudio on Android.
+#[cfg(any(all(windows, feature = "window"), all(target_os = "android", feature = "android")))]
 mod device {
     use super::*;
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};

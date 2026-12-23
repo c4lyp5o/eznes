@@ -81,6 +81,12 @@ impl Framebuffer {
         &self.pixels
     }
 
+    /// The pixels, row by row, for drawing directly.
+    #[inline]
+    pub fn pixels_mut(&mut self) -> &mut [Rgb] {
+        &mut self.pixels
+    }
+
     /// The PPU's RGB8 frame converted to this surface (used by the UI).
     pub fn from_rgb8(rgb8: &[u8], width: usize, height: usize) -> Self {
         assert_eq!(
