@@ -1,6 +1,6 @@
 [package]
 name = "eznes"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "A Nintendo Entertainment System emulator written from scratch: fast, with picture filters (xBR, FSR 1, CRT), save states and its own UI."
 license = "MIT"

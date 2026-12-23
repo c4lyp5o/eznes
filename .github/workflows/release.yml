@@ -1,10 +1,12 @@
 name: release
 
-# Push a tag like v0.1.0 to build the binaries and publish a GitHub release
-# with them (notes from CHANGELOG.md's section for that version).
+# Push a tag like v1.0.0 to build every platform and publish a GitHub
+# release (notes from CHANGELOG.md's section for that version). Run it by
+# hand (workflow_dispatch) to build everything without publishing.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -17,13 +19,25 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            name: linux-x86_64
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            name: linux-arm64
             archive: tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            name: windows-x86_64
             archive: zip
           - os: macos-latest
             target: aarch64-apple-darwin
+            name: macos-arm64
             archive: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            name: macos-x86_64
+            archive: tar.gz
+            cross: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -35,12 +49,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libwayland-dev
-      - run: cargo test --release --features window
+      - name: Test
+        # A cross build (Intel Mac on an Arm runner) cannot run its tests.
+        if: ${{ !matrix.cross }}
+        run: cargo test --release --features window
       - run: cargo build --release --features window --target ${{ matrix.target }}
       - name: Package
         shell: bash
         run: |
-          name="eznes-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          tag="${GITHUB_REF_NAME}"
+          [[ "$GITHUB_REF" == refs/tags/* ]] || tag="dev"
+          name="eznes-${tag}-${{ matrix.name }}"
           mkdir "$name"
           bin="target/${{ matrix.target }}/release/eznes"
           [ -f "$bin.exe" ] && bin="$bin.exe"
@@ -52,7 +71,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: ${{ matrix.name }}
           path: eznes-*.${{ matrix.archive }}
 
   android:
@@ -92,8 +111,10 @@ jobs:
         run: gradle assembleRelease --console=plain
       - name: Package
         run: |
+          tag="${GITHUB_REF_NAME}"
+          [[ "$GITHUB_REF" == refs/tags/* ]] || tag="dev"
           mkdir dist
-          cp android/app/build/outputs/apk/release/app-release.apk "dist/eznes-${GITHUB_REF_NAME}-android.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "dist/eznes-${tag}-android.apk"
       - uses: actions/upload-artifact@v4
         with:
           name: android
@@ -101,6 +122,7 @@ jobs:
 
   publish:
     needs: [build, android]
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -111,8 +133,10 @@ jobs:
       - name: Release notes from CHANGELOG.md
         run: |
           version="${GITHUB_REF_NAME#v}"
-          awk -v v="## $version" '$0 == v {on = 1; next} /^## / {on = 0} on' CHANGELOG.md > notes.md
+          awk -v v="$version" 'index($0, "## [" v "]") == 1 {on = 1; next} /^## / {on = 0} on' CHANGELOG.md > notes.md
           test -s notes.md || echo "eznes $version" > notes.md
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
