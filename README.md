@@ -15,7 +15,8 @@ dependency on another emulator.
 - **Headless**: run a ROM for N frames and dump a PNG, a WAV and/or a save
   state. Deterministic: the same inputs give the same bytes.
 
-The ROM is not included. Use a legally obtained iNES/NES 2.0 image.
+The ROM is not included. Use a legally obtained iNES/NES 2.0 image; zipped
+ROMs load directly.
 
 ## Build and run
 
@@ -110,7 +111,9 @@ machine the heaviest (FSR) takes about 13 ms per frame and xBR about 7 ms.
   10 (MMC4), 11 (Color Dreams), 34 (BNROM and NINA-001), 66 (GxROM) and
   71 (Camerica). Together these cover most of the licensed library. Other
   mappers are refused at load time with a clear message.
-- **ROM images**: iNES and NES 2.0 headers; four-screen nametables.
+- **ROM images**: iNES and NES 2.0 headers, plain or zipped (the first
+  `.nes` in the archive; a small built-in decoder, CRC-checked);
+  four-screen nametables.
 - **Battery RAM**: saved and loaded with the game.
 
 ### Test ROM results

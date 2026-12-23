@@ -28,8 +28,7 @@ fn run() -> Result<(), String> {
         .rom
         .as_ref()
         .ok_or_else(|| "no ROM given; use `--ui` or `--rom <PATH>`".to_string())?;
-    let bytes =
-        std::fs::read(rom).map_err(|e| format!("cannot read {}: {e}", rom.display()))?;
+    let bytes = eznes::rom::read(rom)?;
     let mut cart = Cartridge::from_ines(&bytes)?;
     if let Some(path) = &options.load_ram {
         cart.load_battery(path)?;

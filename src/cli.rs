@@ -9,7 +9,8 @@ USAGE:
     eznes [--rom <PATH>] [OPTIONS]
 
 OPTIONS:
-    --rom <PATH>        iNES/NES 2.0 ROM image (required for headless runs)
+    --rom <PATH>        iNES/NES 2.0 ROM image, or a zip holding one
+                        (required for headless runs)
     --ui                Open the front end (launcher, ROM browser, pause menu,
                         save states); needs a build with `--features window`.
                         A window build with no arguments opens it too.

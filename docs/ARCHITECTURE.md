@@ -13,6 +13,8 @@ is the only place that connects the blocks:
 - `machine`: the CPU address bus, controller ports, DMA and block timing.
 - `frame` / `present`: RGB output and optional window presentation.
 - `state`: little-endian save-state writer/reader (no serde).
+- `rom`: reads a ROM file, plain or the first `.nes` in a zip (its own
+  DEFLATE decoder and CRC-32).
 - `fb`: `0x00RRGGBB` surface for the UI and the window.
 - `video`: picture filters (Scale2x, xBR, FSR 1, CRT), CPU and threaded.
 - `pace`: wall-clock frame pacing for the frame-rate cap.

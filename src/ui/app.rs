@@ -316,7 +316,7 @@ impl App {
 
     fn new_machine(&mut self) -> Result<Machine, String> {
         let rom = self.cfg.rom.as_ref().ok_or("choose a ROM first")?;
-        let bytes = std::fs::read(rom).map_err(|e| format!("ROM: {e}"))?;
+        let bytes = crate::rom::read(rom).map_err(|e| format!("ROM: {e}"))?;
         let mut cart = Cartridge::from_ines(&bytes).map_err(|e| format!("ROM: {e}"))?;
         if let Err(e) = cart.load_battery(self.battery_path()) {
             self.toast(format!("Save RAM not loaded: {e}"));
