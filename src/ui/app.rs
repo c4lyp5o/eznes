@@ -371,7 +371,7 @@ impl App {
         self.update_title();
     }
 
-    /// "eznes 0.2.0", plus the game's name while one is loaded.
+    /// "eznes 0.1.0", plus the game's name while one is loaded.
     fn update_title(&mut self) {
         let mut title = format!("eznes {}", env!("CARGO_PKG_VERSION"));
         if self.machine.is_some()

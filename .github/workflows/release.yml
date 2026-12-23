@@ -1,6 +1,6 @@
 name: release
 
-# Push a tag like v0.2.0 to build the binaries and publish a GitHub release
+# Push a tag like v0.1.0 to build the binaries and publish a GitHub release
 # with them (notes from CHANGELOG.md's section for that version).
 on:
   push:

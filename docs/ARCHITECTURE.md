@@ -44,7 +44,7 @@ sample, then advances its channels in closed form between events.
 ## Save states
 
 `Machine::save()` returns a versioned byte blob (`EZNESST3` magic; `EZNESST2`
-states from 0.1, which predate the DMC, still load): a
+states from early development builds, which predate the DMC, still load): a
 64-bit ROM fingerprint (FNV-1a of PRG+CHR), then CPU, PPU, APU, 2 KiB RAM,
 controllers, mapper registers, PRG/CHR RAM and the current frame. The ROM
 itself is not stored; loading a state into a different ROM is refused. `Machine::load()` validates what it reads and rejects truncated or
