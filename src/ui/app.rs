@@ -88,6 +88,9 @@ struct App {
     scaled: Option<(u64, Filter, usize)>,
     /// The window image when it is bigger than `fb`.
     out: Vec<u32>,
+    /// The running game's battery file and the RAM last written to it.
+    battery: Option<(PathBuf, Vec<u8>)>,
+    battery_checked: Instant,
     quit: bool,
 }
 
@@ -195,6 +198,8 @@ impl App {
             scaler: Scaler::new(cfg.filter),
             scaled: None,
             out: Vec::new(),
+            battery: None,
+            battery_checked: Instant::now(),
             quit: false,
             cfg,
         };
@@ -289,19 +294,64 @@ impl App {
         self.screen = Screen::Slots { save };
     }
 
+    /// Where the game's battery-backed RAM is kept.
+    fn battery_path(&self) -> PathBuf {
+        let stem = self
+            .cfg
+            .rom
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "norom".into());
+        config::dir().join("saves").join(format!("{stem}.sav"))
+    }
+
     fn new_machine(&mut self) -> Result<Machine, String> {
         let rom = self.cfg.rom.as_ref().ok_or("choose a ROM first")?;
         let bytes = std::fs::read(rom).map_err(|e| format!("ROM: {e}"))?;
-        let cart = Cartridge::from_ines(&bytes).map_err(|e| format!("ROM: {e}"))?;
+        let mut cart = Cartridge::from_ines(&bytes).map_err(|e| format!("ROM: {e}"))?;
+        if let Err(e) = cart.load_battery(self.battery_path()) {
+            self.toast(format!("Save RAM not loaded: {e}"));
+        }
         let mut m = Machine::new(cart);
         m.apu.capture = self.sound.is_some();
         Ok(m)
     }
 
+    /// Make `m` the running game, writing out the previous one's save RAM.
+    fn set_machine(&mut self, m: Option<Machine>) {
+        self.flush_battery();
+        self.battery = m
+            .as_ref()
+            .filter(|m| m.cart.battery)
+            .map(|m| (self.battery_path(), m.cart.prg_ram.clone()));
+        self.machine = m;
+    }
+
+    /// Write the game's battery-backed RAM if it changed since last time.
+    fn flush_battery(&mut self) {
+        self.battery_checked = Instant::now();
+        let (Some(m), Some((path, saved))) = (&self.machine, &mut self.battery) else {
+            return;
+        };
+        if m.cart.prg_ram == *saved {
+            return;
+        }
+        match config::write_file(path, &m.cart.prg_ram) {
+            Ok(()) => saved.clone_from(&m.cart.prg_ram),
+            Err(e) => {
+                let msg = format!("Save RAM not written: {e}");
+                // Do not retry every tick; the next change tries again.
+                saved.clone_from(&m.cart.prg_ram);
+                self.toast(msg);
+            }
+        }
+    }
+
     fn boot(&mut self) {
         match self.new_machine() {
             Ok(m) => {
-                self.machine = Some(m);
+                self.set_machine(Some(m));
                 self.screen = Screen::Running;
                 self.rate_at = Instant::now();
                 self.rate_frames = 0;
@@ -336,7 +386,7 @@ impl App {
             Ok(m) => {
                 self.frame = Framebuffer::from_rgb8(&m.frame_rgb, NES_W, NES_H);
                 self.frame_gen += 1;
-                self.machine = Some(m);
+                self.set_machine(Some(m));
                 self.screen = Screen::Running;
                 self.toast(format!("Loaded slot {slot}"));
             }
@@ -421,6 +471,9 @@ impl App {
             }
         }
         let frames = m.frames_run.saturating_sub(before);
+        if self.battery_checked.elapsed() >= Duration::from_secs(2) {
+            self.flush_battery();
+        }
         self.rate_frames += frames;
         let dt = self.rate_at.elapsed().as_secs_f64();
         if dt >= 1.0 {
@@ -573,7 +626,7 @@ impl App {
             }
             9 => self.screen = Screen::Help,
             _ => {
-                self.machine = None;
+                self.set_machine(None);
                 self.refresh_launcher();
                 self.screen = Screen::Launcher;
             }
@@ -904,6 +957,7 @@ pub fn run(rom: Option<PathBuf>) -> Result<(), String> {
     while app.win.is_open() && !app.quit && end.is_ok() {
         end = app.frame();
     }
+    app.flush_battery();
     let _ = app.cfg.save();
     end
 }

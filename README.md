@@ -63,8 +63,9 @@ and `--fps` apply). `eznes --help` lists every option.
 
 Menus take arrows, Enter and Esc, or the mouse.
 
-Settings live in `ui.conf`, with save slots in `states/` and screenshots in
-`screens/`, under `%LOCALAPPDATA%\eznes` on Windows and
+Settings live in `ui.conf`, with save slots in `states/`, games' own
+battery saves in `saves/` (written within two seconds of a change, and on
+exit) and screenshots in `screens/`, under `%LOCALAPPDATA%\eznes` on Windows and
 `$XDG_CONFIG_HOME/eznes` (usually `~/.config/eznes`) elsewhere.
 
 ## Picture filters

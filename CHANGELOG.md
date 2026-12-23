@@ -29,6 +29,8 @@
 - PPU: register accesses see the PPU at their own cycle; the $2002/vblank
   race; NMI enable edge and delay; the odd-frame short line; sprite
   overflow with background-only rendering and for sprites at Y=239.
+- The front end now keeps games' battery-backed saves (`saves/<rom>.sav`).
+  They used to be lost on exit.
 - The Controls screen no longer closes the window.
 - The pause menu keeps its width as labels change.
 
