@@ -326,6 +326,18 @@ impl App {
             .filter(|m| m.cart.battery)
             .map(|m| (self.battery_path(), m.cart.prg_ram.clone()));
         self.machine = m;
+        self.update_title();
+    }
+
+    /// "eznes 0.2.0", plus the game's name while one is loaded.
+    fn update_title(&mut self) {
+        let mut title = format!("eznes {}", env!("CARGO_PKG_VERSION"));
+        if self.machine.is_some()
+            && let Some(stem) = self.cfg.rom.as_ref().and_then(|p| p.file_stem())
+        {
+            title = format!("{} - {title}", stem.to_string_lossy());
+        }
+        self.win.set_title(&title);
     }
 
     /// Write the game's battery-backed RAM if it changed since last time.
@@ -418,7 +430,10 @@ impl App {
     fn set_scale(&mut self, scale: u32) {
         self.cfg.scale = scale;
         match open_window(scale) {
-            Ok(w) => self.win = w,
+            Ok(w) => {
+                self.win = w;
+                self.update_title();
+            }
             Err(e) => self.toast(e),
         }
         let _ = self.cfg.save();
