@@ -329,10 +329,6 @@ impl Ppu {
         PALETTE_RGB[index & 0x3f]
     }
 
-    fn read_nametable(&self, addr: u16, mirroring: Mirroring) -> u8 {
-        self.ciram[self.mirror_index(addr, mirroring)]
-    }
-
     fn render_scanline(&mut self, y: usize, chr: &mut impl ChrBus, mirroring: Mirroring, rgb: &mut [u8]) {
         let row = &mut rgb[y * WIDTH * 3..(y + 1) * WIDTH * 3];
 
@@ -365,11 +361,14 @@ impl Ppu {
             // The background is a flat row fetched with the loopy `v` state.
             // `self.x` (fine-X) shifts the first tile left by 0..7 pixels.
             let mut bg_v = self.v;
+            // CIRAM offset of each of the four nametables under `mirroring`.
+            let nt: [usize; 4] = std::array::from_fn(|i| self.mirror_index(0x2000 + i as u16 * 0x400, mirroring));
+            let ciram = &self.ciram[..];
+            let read_nt = |addr: u16| ciram[nt[(addr as usize >> 10) & 3] + (addr as usize & 0x3ff)];
             for tile_px in bg_line.as_chunks_mut::<8>().0 {
-                let tile_addr = 0x2000 | (bg_v & 0x0fff);
-                let tile = self.read_nametable(tile_addr, mirroring) as u16;
+                let tile = read_nt(0x2000 | (bg_v & 0x0fff)) as u16;
                 let attr_addr = 0x23c0 | (bg_v & 0x0c00) | ((bg_v >> 4) & 0x38) | ((bg_v >> 2) & 0x07);
-                let attr = self.read_nametable(attr_addr, mirroring);
+                let attr = read_nt(attr_addr);
                 let shift = ((bg_v >> 4) & 4) | (bg_v & 2);
                 let palette_base = (((attr >> shift) & 3) << 2) as u64;
                 let fine_y = (bg_v >> 12) & 7;

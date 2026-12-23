@@ -25,8 +25,8 @@ const NOISE_PERIODS: [u16; 16] = [
     4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068,
 ];
 
-const CPU_HZ: f64 = 1_789_773.0;
-const SAMPLE_HZ: f64 = 44_100.0;
+const CPU_HZ: u32 = 1_789_773;
+const SAMPLE_HZ: u32 = 44_100;
 
 /// A down-counter that reloads `period` when clocked at zero, clocked `n`
 /// times from `timer`: returns (number of reloads, new timer value).
@@ -426,7 +426,11 @@ pub struct Apu {
     pulse2_enabled: bool,
     triangle_enabled: bool,
     noise_enabled: bool,
-    cycle_accumulator: f64,
+    /// Progress to the next output sample in units of 1/CPU_HZ sample: each
+    /// CPU cycle adds SAMPLE_HZ, and a sample is taken on reaching CPU_HZ.
+    /// Exact integer arithmetic, so the next sample point is one division
+    /// away instead of a per-cycle float loop.
+    sample_phase: u32,
     pub samples: Vec<i16>,
     pub capture: bool,
     cpu_cycles: u64,
@@ -454,7 +458,7 @@ impl Apu {
             pulse2_enabled: false,
             triangle_enabled: false,
             noise_enabled: false,
-            cycle_accumulator: 0.0,
+            sample_phase: 0,
             samples: Vec::new(),
             capture: true,
             cpu_cycles: 0,
@@ -562,17 +566,14 @@ impl Apu {
             // sums (and the sample points) are exactly those of `tick_one`.
             let mut sample = false;
             if self.capture {
-                let mut k = 0;
-                while k < n {
-                    k += 1;
-                    self.cycle_accumulator += SAMPLE_HZ / CPU_HZ;
-                    if self.cycle_accumulator >= 1.0 {
-                        self.cycle_accumulator -= 1.0;
-                        sample = true;
-                        break;
-                    }
+                let to_sample = (CPU_HZ - self.sample_phase).div_ceil(SAMPLE_HZ);
+                if to_sample <= n {
+                    n = to_sample;
+                    self.sample_phase = self.sample_phase + SAMPLE_HZ * n - CPU_HZ;
+                    sample = true;
+                } else {
+                    self.sample_phase += SAMPLE_HZ * n;
                 }
-                n = k;
             }
 
             // Pulse timers tick on even APU cycles.
@@ -678,9 +679,9 @@ impl Apu {
         }
 
         if self.capture {
-            self.cycle_accumulator += SAMPLE_HZ / CPU_HZ;
-            if self.cycle_accumulator >= 1.0 {
-                self.cycle_accumulator -= 1.0;
+            self.sample_phase += SAMPLE_HZ;
+            if self.sample_phase >= CPU_HZ {
+                self.sample_phase -= CPU_HZ;
                 let sample = self.mix();
                 self.samples.push(sample);
             }
@@ -798,7 +799,8 @@ impl Apu {
         w.bool(self.noise_enabled);
         w.u64(self.cpu_cycles);
         w.u64(self.apu_cycle);
-        w.u64(self.cycle_accumulator.to_bits());
+        // Stored as the fraction of a sample, as earlier versions did.
+        w.u64((self.sample_phase as f64 / CPU_HZ as f64).to_bits());
     }
 
     pub fn load(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
@@ -836,7 +838,8 @@ impl Apu {
         self.noise_enabled = r.bool()?;
         self.cpu_cycles = r.u64()?;
         self.apu_cycle = r.u64()?;
-        self.cycle_accumulator = f64::from_bits(r.u64()?);
+        let fraction = f64::from_bits(r.u64()?);
+        self.sample_phase = ((fraction * CPU_HZ as f64).round() as u32).min(CPU_HZ - 1);
         self.sync_frame_phase();
         self.sync_at = 0;
         Ok(())
