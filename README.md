@@ -88,8 +88,8 @@ machine the heaviest (FSR) takes about 13 ms per frame and xBR about 7 ms.
 ## Hardware support
 
 - **CPU**: the full NMOS 6502 instruction set, including every unofficial
-  opcode, with correct cycle counts, NMI/IRQ and the indirect-JMP page-wrap
-  bug.
+  opcode, with correct cycle counts, NMI/IRQ (with the one-instruction
+  delay after CLI, SEI and PLP) and the indirect-JMP page-wrap bug.
 - **PPU**: background and sprites, 8x16 sprites, sprite 0 hit, sprite
   overflow, fine scrolling, left-column clipping. Register accesses see the
   PPU at their own bus cycle; the vblank/NMI race behaves as on hardware;
@@ -112,6 +112,7 @@ Checked against the standard community test ROMs
 | nestest (log compare, unofficial opcodes included) | all 8991 instructions |
 | blargg instr_test-v5 | 16 / 16 |
 | blargg instr_timing | 2 / 2 |
+| blargg cpu_interrupts_v2 | 1 / 5 |
 | blargg ppu_vbl_nmi | 6 / 10 |
 | blargg sprite_hit_tests | 11 / 11 |
 | blargg sprite_overflow_tests | 3 / 5 |

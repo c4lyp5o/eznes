@@ -360,7 +360,7 @@ impl Machine {
         if rom_id != ours {
             return Err("state belongs to a different ROM".into());
         }
-        self.cpu.load(&mut r)?;
+        self.cpu.load(&mut r, with_dmc)?;
         self.ppu.load(&mut r, with_dmc)?;
         self.apu.load(&mut r, with_dmc)?;
         self.ram.copy_from_slice(r.bytes(2048)?);

@@ -20,6 +20,10 @@ pub struct Cpu {
     pub pc: u16,
     nmi_pending: bool,
     irq_line: bool,
+    /// The I flag as the last instruction polled it, before its final
+    /// cycle: CLI, SEI and PLP change I too late for their own poll, so an
+    /// IRQ waits (or still gets in) for one more instruction.
+    polled_i: bool,
     pub last_cycles: u8,
 }
 
@@ -65,6 +69,7 @@ impl Cpu {
             pc: 0,
             nmi_pending: false,
             irq_line: false,
+            polled_i: true,
             last_cycles: 0,
         }
     }
@@ -77,6 +82,7 @@ impl Cpu {
         self.p = UNUSED | INTERRUPT_DISABLE;
         self.nmi_pending = false;
         self.irq_line = false;
+        self.polled_i = true;
         self.pc = self.read16(bus, 0xfffc);
         self.last_cycles = 7;
     }
@@ -213,16 +219,18 @@ impl Cpu {
             self.push(bus, self.pc as u8);
             self.push(bus, (self.p & !BREAK) | UNUSED);
             self.set_flag(INTERRUPT_DISABLE, true);
+            self.polled_i = true;
             self.pc = self.read16(bus, 0xfffa);
             self.last_cycles = 7;
             bus.tick(7);
             return 7;
         }
-        if self.irq_line && !self.flag(INTERRUPT_DISABLE) {
+        if self.irq_line && !self.polled_i {
             self.push(bus, (self.pc >> 8) as u8);
             self.push(bus, self.pc as u8);
             self.push(bus, (self.p & !BREAK) | UNUSED);
             self.set_flag(INTERRUPT_DISABLE, true);
+            self.polled_i = true;
             self.pc = self.read16(bus, 0xfffe);
             self.last_cycles = 7;
             bus.tick(7);
@@ -231,7 +239,10 @@ impl Cpu {
 
         let opcode = bus.read(self.pc);
         self.pc = self.pc.wrapping_add(1);
+        let i_before = self.p & INTERRUPT_DISABLE != 0;
         let cycles = self.execute(opcode, bus);
+        // CLI, SEI, PLP: the poll saw I as it was.
+        self.polled_i = if matches!(opcode, 0x58 | 0x78 | 0x28) { i_before } else { self.p & INTERRUPT_DISABLE != 0 };
         self.last_cycles = cycles;
         bus.tick(cycles as u64);
         cycles
@@ -834,9 +845,11 @@ impl Cpu {
         w.bool(self.nmi_pending);
         w.bool(self.irq_line);
         w.u8(self.last_cycles);
+        w.bool(self.polled_i);
     }
 
-    pub fn load(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
+    /// Load a state; `v3` is false for format 2, which had no `polled_i`.
+    pub fn load(&mut self, r: &mut crate::state::Reader, v3: bool) -> Result<(), String> {
         self.a = r.u8()?;
         self.x = r.u8()?;
         self.y = r.u8()?;
@@ -846,6 +859,7 @@ impl Cpu {
         self.nmi_pending = r.bool()?;
         self.irq_line = r.bool()?;
         self.last_cycles = r.u8()?;
+        self.polled_i = if v3 { r.bool()? } else { self.p & INTERRUPT_DISABLE != 0 };
         Ok(())
     }
 }

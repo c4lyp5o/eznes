@@ -20,6 +20,8 @@
 - Nametable writes in vblank with rendering left on could land at the
   start of the row: the horizontal scroll copy ran on vblank lines too.
   Games that update a status bar or text this way lost letters.
+- An IRQ pending at CLI now waits one instruction, and one arriving
+  just as SEI or PLP sets I still gets in, as on hardware.
 - CPU cycle counts for all addressing modes (nestest matches all 8991
   instructions; blargg instr_timing passes).
 - MMC3 scanline IRQ: clocked by PPU A12 at the hardware's fetch times and
