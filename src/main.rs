@@ -46,10 +46,14 @@ fn run() -> Result<(), String> {
     }
 
     if options.window {
-        eznes::present::run_window(&mut machine, options.frames, options.scale)?;
+        let fps = options.fps.unwrap_or(eznes::pace::NES_FPS);
+        eznes::present::run_window(&mut machine, options.frames, options.scale, fps)?;
     } else {
+        let mut pacer = eznes::pace::Pacer::new(options.fps.unwrap_or(0.0));
         for _ in 0..options.frames {
+            pacer.wait();
             machine.step_frame();
+            pacer.ran(1);
         }
         if options.frames > 0
             && let Some(path) = &options.dump {

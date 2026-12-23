@@ -22,6 +22,9 @@ OPTIONS:
     --load-state <PATH> Resume from a snapshot instead of booting from reset
     --save-ram <PATH>   Save battery-backed PRG RAM at exit
     --load-ram <PATH>   Load battery-backed PRG RAM before reset
+    --fps <N>           Frame-rate cap; 60.0988 is the NES's real speed and 0
+                        is no cap (default: no cap headless, real speed with
+                        --window)
     --quiet             Suppress progress output
 ";
 
@@ -39,6 +42,8 @@ pub struct Options {
     pub save_ram: Option<PathBuf>,
     pub load_ram: Option<PathBuf>,
     pub quiet: bool,
+    /// `--fps`, if given (0 = no cap).
+    pub fps: Option<f64>,
 }
 
 impl Options {
@@ -55,6 +60,7 @@ impl Options {
         let mut save_ram = None;
         let mut load_ram = None;
         let mut quiet = false;
+        let mut fps = None;
         let mut iter = args.into_iter();
         while let Some(arg) = iter.next() {
             let mut need = |name: &str| -> Result<String, String> {
@@ -85,6 +91,15 @@ impl Options {
                 "--save-ram" => save_ram = Some(PathBuf::from(need("--save-ram")?)),
                 "--load-ram" => load_ram = Some(PathBuf::from(need("--load-ram")?)),
                 "--quiet" => quiet = true,
+                "--fps" => {
+                    let v: f64 = need("--fps")?
+                        .parse()
+                        .map_err(|_| "--fps must be a number".to_string())?;
+                    if !(0.0..=100_000.0).contains(&v) {
+                        return Err("--fps must be between 0 (no cap) and 100000".into());
+                    }
+                    fps = Some(v);
+                }
                 _ => return Err(format!("unknown argument: {arg}\n\n{USAGE}")),
             }
         }
@@ -105,6 +120,7 @@ impl Options {
             save_ram,
             load_ram,
             quiet,
+            fps,
         })
     }
 }

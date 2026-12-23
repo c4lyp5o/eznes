@@ -10,6 +10,7 @@ pub mod cpu;
 pub mod fb;
 pub mod frame;
 pub mod machine;
+pub mod pace;
 pub mod ppu;
 pub mod state;
 pub mod ui;

@@ -15,8 +15,27 @@ pub struct Config {
     /// Show the status bar while running.
     pub status: bool,
     pub sound: bool,
-    /// Hold the game at real time when it could run faster.
-    pub cap: bool,
+    /// Frame-rate cap: one of [`FPS_CAPS`]; 60 is the NES's real speed and
+    /// 0 is no cap.
+    pub fps_cap: u32,
+}
+
+/// The caps the pause menu cycles through, in order.
+pub const FPS_CAPS: [u32; 5] = [60, 120, 240, 0, 30];
+
+impl Config {
+    /// The cap as frames per second for [`crate::pace::Pacer`] (0 = none).
+    pub fn fps(&self) -> f64 {
+        match self.fps_cap {
+            60 => crate::pace::NES_FPS,
+            n => n as f64,
+        }
+    }
+
+    pub fn next_fps_cap(&self) -> u32 {
+        let i = FPS_CAPS.iter().position(|&c| c == self.fps_cap).unwrap_or(0);
+        FPS_CAPS[(i + 1) % FPS_CAPS.len()]
+    }
 }
 
 impl Default for Config {
@@ -27,7 +46,7 @@ impl Default for Config {
             scale: 1,
             status: true,
             sound: true,
-            cap: true,
+            fps_cap: 60,
         }
     }
 }
@@ -90,7 +109,14 @@ impl Config {
                 }
                 "status" => c.status = v != "0",
                 "sound" => c.sound = v != "0",
-                "frame_cap" => c.cap = v != "0",
+                // Older files stored an on/off switch: 1 = real time.
+                "frame_cap" => {
+                    c.fps_cap = match v.parse::<u32>() {
+                        Ok(1) => 60,
+                        Ok(n) if FPS_CAPS.contains(&n) => n,
+                        _ => c.fps_cap,
+                    }
+                }
                 _ => {}
             }
         }
@@ -111,7 +137,7 @@ impl Config {
             self.scale,
             u8::from(self.status),
             u8::from(self.sound),
-            u8::from(self.cap)
+            self.fps_cap
         )
     }
 
@@ -188,11 +214,27 @@ mod tests {
             scale: 2,
             status: false,
             sound: false,
-            cap: false,
+            fps_cap: 0,
         };
         assert_eq!(Config::parse(&c.serialize()), c);
         let d = Config::parse("scale=3\nnonsense\nfoo=bar\nstatus=1");
         assert_eq!(d.scale, 1, "only 1, 2, 4 and 8 are valid scales");
-        assert!(d.status && d.sound && d.cap);
+        assert!(d.status && d.sound && d.fps_cap == 60);
+    }
+
+    #[test]
+    fn frame_cap_reads_old_switches_and_new_rates() {
+        assert_eq!(Config::parse("frame_cap=1").fps_cap, 60);
+        assert_eq!(Config::parse("frame_cap=0").fps_cap, 0);
+        assert_eq!(Config::parse("frame_cap=240").fps_cap, 240);
+        assert_eq!(Config::parse("frame_cap=77").fps_cap, 60, "unknown rates keep the default");
+        let mut c = Config::default();
+        let mut seen = vec![];
+        for _ in 0..FPS_CAPS.len() {
+            seen.push(c.fps_cap);
+            c.fps_cap = c.next_fps_cap();
+        }
+        assert_eq!(seen, FPS_CAPS);
+        assert_eq!(c.fps_cap, 60);
     }
 }

@@ -20,11 +20,10 @@ use crate::cartridge::Cartridge;
 use crate::fb::Framebuffer;
 use crate::frame::{HEIGHT as NES_H, WIDTH as NES_W};
 use crate::machine::{Machine, button};
+use crate::pace::Pacer;
 
 const W: usize = 512;
 const H: usize = 480;
-/// Pictures a second the console puts out at full speed (NTSC).
-const FULL_FPS: f64 = 60.0988;
 const SLOTS: usize = 4;
 
 enum Screen {
@@ -58,6 +57,8 @@ struct App {
     rate_at: Instant,
     rate_frames: u64,
     speed: f64,
+    /// Holds emulation to `cfg.fps_cap`.
+    pacer: Pacer,
     quit: bool,
 }
 
@@ -115,6 +116,14 @@ fn pad_from_keys(win: &Window) -> u8 {
         .fold(0u8, |b, (_, bit)| b | bit)
 }
 
+fn cap_label(cap: u32) -> String {
+    match cap {
+        0 => "off".into(),
+        60 => "60 (real time)".into(),
+        n => format!("{n} ({:.1}x)", n as f64 / 60.0),
+    }
+}
+
 fn name_of(p: &Option<PathBuf>) -> String {
     p.as_ref()
         .and_then(|p| p.file_name())
@@ -143,6 +152,7 @@ impl App {
             rate_at: Instant::now(),
             rate_frames: 0,
             speed: 0.0,
+            pacer: Pacer::new(cfg.fps()),
             quit: false,
             cfg,
         };
@@ -188,7 +198,7 @@ impl App {
             "Show status bar"
         };
         let sound = if self.cfg.sound { "on" } else { "off" };
-        let cap = if self.cfg.cap { "real time" } else { "off" };
+        let cap = cap_label(self.cfg.fps_cap);
         self.pause.set_items(vec![
             "Resume".into(),
             "Save state...".into(),
@@ -196,7 +206,7 @@ impl App {
             "Screenshot".into(),
             status.into(),
             format!("Sound: {sound}"),
-            format!("Frame cap: {cap}"),
+            format!("FPS cap: {cap}"),
             format!("Window scale: {}x", self.cfg.scale),
             "Controls".into(),
             "Back to launcher".into(),
@@ -334,16 +344,17 @@ impl App {
         };
         let started = Instant::now();
         m.set_controller(0, pad_from_keys(&self.win));
-        // Run whole frames so the picture and the audio stay coherent. With
-        // the cap on, one slice is one window tick; off, take up to 8 frames
-        // per tick so the game can run faster than real time.
+        // Run whole frames so the picture and the audio stay coherent: as
+        // many as the cap says are due (at least one when uncapped), within
+        // the time budget of this window tick.
         let before = m.frames_run;
-        let limit = if self.cfg.cap { 1 } else { 8 };
+        let due = self.pacer.due();
         let mut ran = 0;
-        while ran < limit && (ran == 0 || started.elapsed() < budget) {
+        while ran < due && (ran == 0 || started.elapsed() < budget) {
             m.step_frame();
             ran += 1;
         }
+        self.pacer.ran(ran);
         // Only the last frame of the slice is shown.
         self.frame = Framebuffer::from_rgb8(&m.frame_rgb, NES_W, NES_H);
         if let Some(sound) = &self.sound {
@@ -369,8 +380,10 @@ impl App {
         let y = (H - lh - 2) as i32;
         draw::shade(&mut self.fb, 0, y - 2, W, lh + 4, color::BG, 200);
         let s = format!(
-            "{} frames   {:.1} fps / {:.0}   Esc: menu",
-            m.frames_run, self.speed, FULL_FPS
+            "{} frames   {:.1} fps (cap {})   Esc: menu",
+            m.frames_run,
+            self.speed,
+            cap_label(self.cfg.fps_cap)
         );
         draw::text(&mut self.fb, 6, y, &s, color::TEXT, scale);
     }
@@ -481,7 +494,8 @@ impl App {
                 self.refresh_pause();
             }
             6 => {
-                self.cfg.cap = !self.cfg.cap;
+                self.cfg.fps_cap = self.cfg.next_fps_cap();
+                self.pacer.set_fps(self.cfg.fps());
                 let _ = self.cfg.save();
                 self.refresh_pause();
             }

@@ -27,7 +27,8 @@ impl WindowPresenter {
             },
         )
         .map_err(|e| format!("cannot open window: {e}"))?;
-        window.set_target_fps(60);
+        // Pacing is done by `run_window`; presenting is limited there too.
+        window.set_target_fps(0);
         Ok(Self { window, buffer: vec![0; width * height], scale })
     }
 
@@ -70,23 +71,35 @@ impl WindowPresenter {
     }
 }
 
-pub fn run_window(machine: &mut Machine, frames: u64, scale: u32) -> Result<(), String> {
+/// Run `frames` frames in a window, capped at `fps` (0 = no cap). The window
+/// is redrawn at most 60 times a second; faster caps run frames in between.
+pub fn run_window(machine: &mut Machine, frames: u64, scale: u32, fps: f64) -> Result<(), String> {
     #[cfg(feature = "window")]
     {
+        use std::time::{Duration, Instant};
         let mut window = WindowPresenter::new(&format!("eznes {}", env!("CARGO_PKG_VERSION")), scale)?;
-        for _ in 0..frames {
+        let mut pacer = crate::pace::Pacer::new(fps);
+        let redraw = Duration::from_secs_f64(1.0 / 60.0);
+        let mut drawn: Option<Instant> = None;
+        for i in 0..frames {
             if !window.is_open() {
                 break;
             }
+            pacer.wait();
             machine.set_controller(0, window.keys());
-            let frame = machine.run_frame();
-            window.present(&frame)?;
+            machine.step_frame();
+            pacer.ran(1);
+            if i + 1 == frames || drawn.is_none_or(|t| t.elapsed() >= redraw) {
+                let frame = Frame { rgb: machine.frame_rgb.clone(), number: machine.ppu.frame };
+                window.present(&frame)?;
+                drawn = Some(Instant::now());
+            }
         }
         Ok(())
     }
     #[cfg(not(feature = "window"))]
     {
-        let _ = (machine, frames, scale);
+        let _ = (machine, frames, scale, fps);
         Err("this build has no window support; rebuild with `--features window`".into())
     }
 }
