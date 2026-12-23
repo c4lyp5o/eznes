@@ -24,6 +24,9 @@ impl PadButtons {
     pub const NORTH: u16 = 1 << 7;
     pub const BACK: u16 = 1 << 8;
     pub const START: u16 = 1 << 9;
+    /// Shoulder buttons: rewind (held) and fast-forward (held).
+    pub const LB: u16 = 1 << 10;
+    pub const RB: u16 = 1 << 11;
 
     pub fn has(self, bits: u16) -> bool {
         self.0 & bits != 0
@@ -83,11 +86,12 @@ pub const KEYS: &[(u8, &str)] = &[
 /// Front-end hotkeys, for the Controls screen.
 pub const HOTKEYS: &[&str] = &[
     "Tab       Fast-forward (hold)",
+    "R         Rewind (hold)",
     "F5 / F9   Quick save / load",
     "F2        Next picture filter",
     "F12       Screenshot",
     "Esc / P   Pause menu",
-    "Pad: A/B, Back+Start = menu",
+    "Pad: Back+Start menu, LB/RB rewind/fast",
 ];
 
 #[cfg(test)]

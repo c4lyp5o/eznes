@@ -322,13 +322,26 @@ impl Machine {
     const STATE_MAGIC: &'static [u8; 8] = b"EZNESST3";
     /// The format before the DMC channel; still loads.
     const STATE_MAGIC_V2: &'static [u8; 8] = b"EZNESST2";
+    /// Format 3 without the picture: rewind snapshots, never written out.
+    const SNAPSHOT_MAGIC: &'static [u8; 8] = b"EZNESRW3";
 
     /// Serialize the whole machine for a save slot. The cartridge ROM is not
     /// included (the slot is tied to a ROM by name); mapper state, PRG/CHR RAM
     /// and the CPU/PPU/APU/RAM are.
+    /// The whole machine as a save state.
     pub fn save(&self) -> Vec<u8> {
+        self.write_state(Self::STATE_MAGIC, true)
+    }
+
+    /// The machine without its picture (184 KiB of it), for rewind. It
+    /// loads with [`Machine::load`], which then leaves the picture as is.
+    pub fn snapshot(&self) -> Vec<u8> {
+        self.write_state(Self::SNAPSHOT_MAGIC, false)
+    }
+
+    fn write_state(&self, magic: &[u8; 8], with_frame: bool) -> Vec<u8> {
         let mut w = crate::state::Writer::new();
-        w.bytes(Self::STATE_MAGIC);
+        w.bytes(magic);
         w.u64(self.cart.rom_id);
         self.cpu.save(&mut w);
         self.ppu.save(&mut w);
@@ -344,14 +357,17 @@ impl Machine {
         w.u8(self.mirroring as u8);
         w.u64(self.sample_clock.to_bits());
         self.cart.save(&mut w);
-        w.bytes(&self.frame_rgb);
+        if with_frame {
+            w.bytes(&self.frame_rgb);
+        }
         w.bytes
     }
 
     pub fn load(&mut self, data: &[u8]) -> Result<(), String> {
         let mut r = crate::state::Reader::new(data);
         let magic = r.bytes(8)?;
-        let with_dmc = magic == Self::STATE_MAGIC;
+        let snapshot = magic == Self::SNAPSHOT_MAGIC;
+        let with_dmc = magic == Self::STATE_MAGIC || snapshot;
         if !with_dmc && magic != Self::STATE_MAGIC_V2 {
             return Err("not an eznes save state for this version (bad magic)".into());
         }
@@ -382,7 +398,9 @@ impl Machine {
         };
         self.sample_clock = f64::from_bits(r.u64()?);
         self.cart.load(&mut r, with_dmc)?;
-        self.frame_rgb.copy_from_slice(r.bytes(WIDTH * HEIGHT * 3)?);
+        if !snapshot {
+            self.frame_rgb.copy_from_slice(r.bytes(WIDTH * HEIGHT * 3)?);
+        }
         r.finish()
     }
 }

@@ -9,8 +9,9 @@ dependency on another emulator.
   headroom at 60.
 - **Picture filters**: sharp pixels, Scale2x, xBR, AMD FidelityFX FSR 1 and
   a CRT look (scanlines, aperture grille).
-- **Front end**: launcher, ROM browser, pause menu, four save-state slots per
-  game, quick save/load, fast-forward, screenshots, frame-rate cap, mouse
+- **Front end**: launcher with recent games, ROM browser, pause menu, four
+  save-state slots per game, quick save/load, rewind, fast-forward,
+  screenshots, frame-rate cap, mouse
   and gamepad support, battery saves. Settings persist.
 - **Headless**: run a ROM for N frames and dump a PNG, a WAV and/or a save
   state. Deterministic: the same inputs give the same bytes.
@@ -57,6 +58,7 @@ and `--fps` apply). `eznes --help` lists every option.
 | X / Z | A / B |
 | Enter / Backspace | Start / Select |
 | Tab (hold) | Fast-forward |
+| R (hold) | Rewind (up to 15 seconds) |
 | F5 / F9 | Quick save / quick load (slot 1) |
 | F2 | Next picture filter |
 | F12 | Screenshot |
@@ -68,7 +70,8 @@ Menus take arrows, Enter and Esc, or the mouse.
 Windows, and any pad the kernel reports as a gamepad on Linux (Xbox,
 PlayStation, Switch Pro, 8BitDo...). D-pad or left stick move; the bottom
 and left face buttons are NES B, the right and top NES A; Back/Select and
-Start are Select and Start. **Back + Start** opens the pause menu. In menus,
+Start are Select and Start. Hold LB to rewind and RB to fast-forward.
+**Back + Start** opens the pause menu. In menus,
 A or Start chooses and B goes back. Older DirectInput-only pads on Windows
 are not supported.
 

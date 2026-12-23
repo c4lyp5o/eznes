@@ -80,6 +80,10 @@ struct App {
     speed: f64,
     /// Holds emulation to `cfg.fps_cap`.
     pacer: Pacer,
+    /// Rewind snapshots of the running game, and whether R was held on
+    /// the last tick.
+    rewind: crate::rewind::Rewind,
+    rewinding: bool,
     /// Tab was held on the last tick (fast-forward).
     fast: bool,
     layer: Layer,
@@ -220,6 +224,8 @@ impl App {
             scaled: None,
             out: Vec::new(),
             pads: Gamepads::new(),
+            rewind: crate::rewind::Rewind::new(),
+            rewinding: false,
             pad: PadButtons::default(),
             pad_before: PadButtons::default(),
             battery: None,
@@ -359,6 +365,7 @@ impl App {
             .filter(|m| m.cart.battery)
             .map(|m| (self.battery_path(), m.cart.prg_ram.clone()));
         self.machine = m;
+        self.rewind.clear();
         self.update_title();
     }
 
@@ -496,22 +503,30 @@ impl App {
         // Run whole frames so the picture and the audio stay coherent: as
         // many as the cap says are due (at least one when uncapped), within
         // the time budget of this window tick.
-        // Tab held: run flat out for the slice. On release the cap starts
-        // afresh rather than owing (or being owed) the skipped time.
-        let fast = self.win.is_key_down(Key::Tab);
-        if self.fast && !fast {
+        // Tab held: run flat out for the slice. R held: step back one
+        // snapshot per tick. On release the cap starts afresh rather than
+        // owing (or being owed) the skipped time.
+        let rewinding = self.win.is_key_down(Key::R) || self.pad.has(PadButtons::LB);
+        let fast = !rewinding && (self.win.is_key_down(Key::Tab) || self.pad.has(PadButtons::RB));
+        if (self.fast && !fast) || (self.rewinding && !rewinding) {
             self.pacer.reset();
         }
         self.fast = fast;
+        self.rewinding = rewinding;
         let before = m.frames_run;
-        let due = if fast { u64::MAX } else { self.pacer.due() };
-        let mut ran = 0;
-        while ran < due && (ran == 0 || started.elapsed() < budget) {
-            m.step_frame();
-            ran += 1;
-        }
-        if !fast {
-            self.pacer.ran(ran);
+        if rewinding {
+            self.rewind.step_back(m);
+        } else {
+            let due = if fast { u64::MAX } else { self.pacer.due() };
+            let mut ran = 0;
+            while ran < due && (ran == 0 || started.elapsed() < budget) {
+                m.step_frame();
+                self.rewind.record(m);
+                ran += 1;
+            }
+            if !fast {
+                self.pacer.ran(ran);
+            }
         }
         // Only the last frame of the slice is shown.
         self.frame = Framebuffer::from_rgb8(&m.frame_rgb, NES_W, NES_H);
@@ -519,7 +534,7 @@ impl App {
         if let Some(sound) = &self.sound {
             // Fast-forwarded sound would only pile up behind the picture.
             let samples = m.drain_samples();
-            if !samples.is_empty() && !fast {
+            if !samples.is_empty() && !fast && !rewinding {
                 sound.feed_mono(&samples);
             }
         }
@@ -542,7 +557,13 @@ impl App {
         let lh = draw::line_height(scale);
         let y = (H - lh - 2) as i32;
         draw::shade(&mut self.fb, 0, y - 2, W, lh + 4, color::BG, 200);
-        let cap = if self.fast { ">> fast-forward".into() } else { format!("cap {}", cap_label(self.cfg.fps_cap)) };
+        let cap = if self.rewinding {
+            format!("<< rewind, {:.0} s left", self.rewind.seconds())
+        } else if self.fast {
+            ">> fast-forward".into()
+        } else {
+            format!("cap {}", cap_label(self.cfg.fps_cap))
+        };
         let s = format!("{} frames   {:.1} fps ({cap})   Esc: menu", m.frames_run, self.speed);
         draw::text(&mut self.fb, 6, y, &s, color::TEXT, scale);
     }

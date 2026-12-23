@@ -12,6 +12,7 @@ pub mod frame;
 pub mod machine;
 pub mod pace;
 pub mod ppu;
+pub mod rewind;
 pub mod rom;
 pub mod state;
 pub mod ui;

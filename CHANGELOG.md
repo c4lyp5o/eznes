@@ -9,6 +9,8 @@
   `--filter` for `--window`, `--dump-scale` for upscaled PNG dumps.
 - Gamepads: XInput on Windows, evdev on Linux, no extra libraries. Back +
   Start opens the pause menu; the pad also drives the menus.
+- Rewind: hold R (or LB on a pad) to go back up to 15 seconds, at twice
+  real speed. Snapshots leave out the picture, so 15 seconds is ~11 MB.
 - Hotkeys: hold Tab to fast-forward, F5/F9 quick save/load, F12
   screenshot, F2 next filter, P pause.
 - Frame-rate cap: 60 (real speed), 120, 240, 30 or off, in the pause menu
