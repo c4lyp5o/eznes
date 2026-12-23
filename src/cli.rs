@@ -26,7 +26,7 @@ OPTIONS:
     --fps <N>           Frame-rate cap; 60.0988 is the NES's real speed and 0
                         is no cap (default: no cap headless, real speed with
                         --window)
-    --filter <NAME>     Picture filter: nearest, scale2x, xbr, fsr or crt
+    --filter <NAME>     Picture filter: nearest, scale2x, xbr, fsr, crt or ntsc
                         (used by --window and by --dump with --dump-scale)
     --dump-scale <N>    Upscale the --dump picture 1, 2, 4 or 8 times
                         through --filter (default 1)
@@ -103,7 +103,7 @@ impl Options {
                 "--filter" => {
                     let v = need("--filter")?;
                     filter = crate::video::Filter::from_name(&v).ok_or_else(|| {
-                        format!("unknown filter {v:?}; use nearest, scale2x, xbr, fsr or crt")
+                        format!("unknown filter {v:?}; use nearest, scale2x, xbr, fsr, crt or ntsc")
                     })?;
                 }
                 "--dump-scale" => {

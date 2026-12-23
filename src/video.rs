@@ -26,10 +26,12 @@ pub enum Filter {
     Xbr,
     Fsr,
     Crt,
+    Ntsc,
 }
 
 impl Filter {
-    pub const ALL: [Filter; 5] = [Filter::Nearest, Filter::Scale2x, Filter::Xbr, Filter::Fsr, Filter::Crt];
+    pub const ALL: [Filter; 6] =
+        [Filter::Nearest, Filter::Scale2x, Filter::Xbr, Filter::Fsr, Filter::Crt, Filter::Ntsc];
 
     /// Name used in settings files and on the command line.
     pub fn name(self) -> &'static str {
@@ -39,6 +41,7 @@ impl Filter {
             Filter::Xbr => "xbr",
             Filter::Fsr => "fsr",
             Filter::Crt => "crt",
+            Filter::Ntsc => "ntsc",
         }
     }
 
@@ -50,6 +53,7 @@ impl Filter {
             Filter::Xbr => "xBR smooth",
             Filter::Fsr => "FSR 1 (AMD)",
             Filter::Crt => "CRT",
+            Filter::Ntsc => "NTSC composite",
         }
     }
 
@@ -95,6 +99,7 @@ impl Scaler {
                 rcas(&self.tmp, ow, oh, 0.25, &mut self.out);
             }
             (Filter::Crt, _) => crt(src, w, h, factor, &mut self.out),
+            (Filter::Ntsc, _) => ntsc(src, w, h, factor, &mut self.out),
         }
         &self.out
     }
@@ -553,6 +558,91 @@ fn rcas(src: &[u32], w: usize, h: usize, stops: f32, out: &mut [u32]) {
 /// Entries in the linear-to-display table.
 const ENCODE_STEPS: usize = 4096;
 
+/// Composite samples per NES pixel, and per colour subcarrier cycle: the
+/// PPU's dot is 4 master clocks and the subcarrier 6, sampled at twice
+/// the master clock.
+const NTSC_PER_PIXEL: usize = 8;
+const NTSC_PER_CYCLE: usize = 12;
+/// Each 341-dot line is 2728 samples, 4 past a whole number of cycles, so
+/// the subcarrier phase moves this far from line to line.
+const NTSC_LINE_SHIFT: usize = 2728 % NTSC_PER_CYCLE;
+
+/// NTSC composite: each pixel's colour as luma plus a phase-modulated
+/// chroma subcarrier, decoded again the way a TV does (luma averaged
+/// over one subcarrier cycle, chroma over two). Flat areas come back as
+/// they went in; edges soften, colours bleed, and fine detail picks up
+/// the cross-colour fringes the NES's artists drew for.
+fn ntsc(src: &[u32], w: usize, h: usize, factor: usize, out: &mut [u32]) {
+    // Chroma is averaged over this many samples (three cycles), luma over
+    // one cycle.
+    const CHROMA: usize = NTSC_PER_CYCLE * 3;
+    const PAD: usize = CHROMA;
+    let ow = w * factor;
+    // cos/sin of each subcarrier phase, doubled for demodulation.
+    let carrier: [(f32, f32); NTSC_PER_CYCLE] = std::array::from_fn(|p| {
+        let a = std::f32::consts::TAU * p as f32 / NTSC_PER_CYCLE as f32;
+        (a.cos(), a.sin())
+    });
+    let yiq = |p: u32| {
+        let (r, g, b) = (((p >> 16) & 0xff) as f32, ((p >> 8) & 0xff) as f32, (p & 0xff) as f32);
+        [
+            0.299 * r + 0.587 * g + 0.114 * b,
+            0.595_716 * r - 0.274_453 * g - 0.321_263 * b,
+            0.211_456 * r - 0.522_591 * g + 0.311_135 * b,
+        ]
+    };
+    // Sample position (from the line's first sample, after the padding)
+    // at the centre of each output column.
+    let centres: Vec<usize> = (0..ow).map(|x| PAD + (2 * x + 1) * NTSC_PER_PIXEL / (2 * factor)).collect();
+    par_rows(out, ow, |oy, row| {
+        let y = oy / factor;
+        if oy % factor != 0 {
+            // Filled from the line's first row below.
+            return;
+        }
+        let line = &src[y * w..(y + 1) * w];
+        let phase0 = y * NTSC_LINE_SHIFT;
+        // Running sums of the signal and of it times each carrier.
+        let n = w * NTSC_PER_PIXEL + 2 * PAD;
+        let mut sum = vec![[0f32; 3]; n + 1];
+        let mut acc = [0f32; 3];
+        for s in 0..n {
+            let (c, si) = carrier[(phase0 + s) % NTSC_PER_CYCLE];
+            let px = s.wrapping_sub(PAD) / NTSC_PER_PIXEL;
+            let v = match line.get(px) {
+                Some(&p) if s >= PAD => {
+                    let [yy, i, q] = yiq(p);
+                    yy + i * c + q * si
+                }
+                _ => 0.0,
+            };
+            acc[0] += v;
+            acc[1] += v * 2.0 * c;
+            acc[2] += v * 2.0 * si;
+            sum[s + 1] = acc;
+        }
+        let half = NTSC_PER_CYCLE / 2;
+        for (o, &c) in row.iter_mut().zip(&centres) {
+            let yy = (sum[c + half][0] - sum[c - half][0]) / NTSC_PER_CYCLE as f32;
+            let (lo, hi) = (c - CHROMA / 2, c + CHROMA / 2);
+            let i = (sum[hi][1] - sum[lo][1]) / CHROMA as f32;
+            let q = (sum[hi][2] - sum[lo][2]) / CHROMA as f32;
+            let r = yy + 0.956_296 * i + 0.621_024 * q;
+            let g = yy - 0.272_122 * i - 0.647_381 * q;
+            let b = yy - 1.106_989 * i + 1.704_615 * q;
+            let to8 = |v: f32| (v + 0.5).clamp(0.0, 255.0) as u32;
+            *o = to8(r) << 16 | to8(g) << 8 | to8(b);
+        }
+    });
+    // Each line's other rows repeat its first.
+    for y in 0..h {
+        let first = y * factor * ow;
+        for k in 1..factor {
+            out.copy_within(first..first + ow, first + k * ow);
+        }
+    }
+}
+
 fn crt(src: &[u32], w: usize, h: usize, factor: usize, out: &mut [u32]) {
     let ow = w * factor;
     // The mask needs a few output pixels per source pixel to read as a
@@ -657,6 +747,32 @@ mod tests {
     }
 
     #[test]
+    fn ntsc_keeps_flat_colours_and_fringes_edges() {
+        let channels = |p: u32| [(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff].map(|c| c as i32);
+        // Flat: every colour of the image comes back within one level,
+        // away from the black border at the picture's edges.
+        for colour in [0x33_66_99, 0xf8_b8_00, 0x00_00_fc, 0xfc_fc_fc] {
+            let src = vec![colour; 32 * 4];
+            let mut s = Scaler::new(Filter::Ntsc);
+            let out = s.run(&src, 32, 4, 2);
+            for &p in &out[16..48] {
+                let (a, b) = (channels(p), channels(colour));
+                assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 1), "{colour:06x} -> {p:06x}");
+            }
+        }
+        // A black-to-white edge picks up colour (cross-colour) and softens.
+        let src: Vec<u32> = (0..32 * 2).map(|i| if i % 32 < 16 { 0 } else { 0xff_ff_ff }).collect();
+        let mut s = Scaler::new(Filter::Ntsc);
+        let out = s.run(&src, 32, 2, 4);
+        let near = &out[14 * 4..18 * 4];
+        assert!(near.iter().any(|&p| {
+            let [r, g, b] = channels(p);
+            r.max(g).max(b) - r.min(g).min(b) > 8
+        }));
+        assert!(near.iter().any(|&p| p != 0 && p != 0xff_ff_ff));
+    }
+
+    #[test]
     fn nearest_replicates_pixels() {
         let src = [1, 2, 3, 4];
         let mut s = Scaler::new(Filter::Nearest);
@@ -716,7 +832,8 @@ mod tests {
         for f in Filter::ALL {
             assert_eq!(Filter::from_name(f.name()), Some(f));
         }
-        assert_eq!(Filter::Crt.next(), Filter::Nearest);
+        assert_eq!(Filter::Crt.next(), Filter::Ntsc);
+        assert_eq!(Filter::Ntsc.next(), Filter::Nearest);
     }
 }
 

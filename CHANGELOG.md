@@ -5,7 +5,7 @@
 ### New
 
 - Picture filters: Scale2x, xBR, AMD FidelityFX FSR 1 (EASU + RCAS, ported
-  to the CPU) and a CRT look. Choose under Picture in the menus or with F2;
+  to the CPU), a CRT look and NTSC composite. Choose under Picture in the menus or with F2;
   `--filter` for `--window`, `--dump-scale` for upscaled PNG dumps.
 - Gamepads: XInput on Windows, evdev on Linux, no extra libraries. Back +
   Start opens the pause menu; the pad also drives the menus.

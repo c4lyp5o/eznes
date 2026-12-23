@@ -58,4 +58,4 @@ The `xbr` filter implements Hyllian's xBR level 2 rules (as in the libretro
 
 The `scale2x` filter implements the Scale2x/EPX rules as specified by Andrea
 Mazzoleni (https://www.scale2x.it/algorithm); the algorithm itself is free to
-implement. The CRT filter is original to eznes.
+implement. The CRT and NTSC composite filters are original to eznes.

@@ -7,8 +7,8 @@ dependency on another emulator.
 - **Fast**: about 2,300 frames per second headless on one core (Super Mario
   Bros. 3 with sound), so even the heaviest picture filter leaves plenty of
   headroom at 60.
-- **Picture filters**: sharp pixels, Scale2x, xBR, AMD FidelityFX FSR 1 and
-  a CRT look (scanlines, aperture grille).
+- **Picture filters**: sharp pixels, Scale2x, xBR, AMD FidelityFX FSR 1, a
+  CRT look (scanlines, aperture grille) and NTSC composite.
 - **Front end**: launcher with recent games, ROM browser, pause menu, four
   save-state slots per game, quick save/load, rewind, fast-forward,
   screenshots, frame-rate cap, mouse
@@ -93,9 +93,11 @@ crisp.
 | xBR smooth | Hyllian's edge-directed xBR: smooth curves with clean edges. The best fit for pixel art. |
 | FSR 1 (AMD) | AMD FidelityFX Super Resolution 1 (edge-adaptive upscale plus contrast-adaptive sharpening), ported to the CPU. Made for 3D scenes, so on pixel art it reads as soft. |
 | CRT | Scanlines whose width follows brightness, an aperture grille and a little horizontal glow, mixed in linear light. |
+| NTSC composite | The picture as a composite TV decoded it: each pixel's colour on the 3.58 MHz subcarrier at the NES's own timing (8 samples per pixel, the phase stepping each line), then filtered like a TV. Flat colours stay true; edges soften and pick up the colour fringes NES artists drew for. |
 
 All filters run on the CPU, split across threads. At 4x on a four-core
-machine the heaviest (FSR) takes about 13 ms per frame and xBR about 7 ms.
+machine the heaviest (FSR) takes about 13 ms per frame, xBR about 7 ms and
+NTSC about 4 ms.
 
 ## Hardware support
 
