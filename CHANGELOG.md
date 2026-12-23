@@ -1,0 +1,49 @@
+# Changelog
+
+## 0.2.0
+
+### New
+
+- Picture filters: Scale2x, xBR, AMD FidelityFX FSR 1 (EASU + RCAS, ported
+  to the CPU) and a CRT look. Choose under Picture in the menus or with F2;
+  `--filter` for `--window`, `--dump-scale` for upscaled PNG dumps.
+- Hotkeys: hold Tab to fast-forward, F5/F9 quick save/load, F12
+  screenshot, F2 next filter, P pause.
+- Frame-rate cap: 60 (real speed), 120, 240, 30 or off, in the pause menu
+  and as `--fps`.
+- DMC channel: sampled drums and voices now play.
+- Every unofficial 6502 opcode. A game that used one used to stop the
+  emulator.
+
+### Fixed
+
+- CPU cycle counts for all addressing modes (nestest matches all 8991
+  instructions; blargg instr_timing passes).
+- MMC3 scanline IRQ: clocked by PPU A12 at the hardware's fetch times and
+  from $2006/$2007, fixing split screens such as Super Mario Bros. 3's
+  status bar.
+- MMC1 PRG mode 2 mapped the wrong bank at $8000.
+- APU: the frame sequencer follows the hardware steps in both modes, a
+  $4017 write with bit 7 clocks at once, and the output goes through the
+  console's filters (it used to sit on a large DC offset and clip).
+- PPU: register accesses see the PPU at their own cycle; the $2002/vblank
+  race; NMI enable edge and delay; the odd-frame short line; sprite
+  overflow with background-only rendering and for sprites at Y=239.
+- The Controls screen no longer closes the window.
+- The pause menu keeps its width as labels change.
+
+### Faster
+
+- About 5x faster overall than 0.1 (SMB3: 435 to about 2,300 frames per
+  second headless, with sound): bank tables, an event-driven PPU, a
+  per-line renderer, a lazy APU with an exact integer sample clock, and
+  fewer copies per frame.
+
+### Compatibility
+
+- Save states are format 3. Format 2 states load (the DMC starts silent).
+
+## 0.1.0
+
+First release: CPU, PPU, APU (pulse, triangle, noise), mappers 0-4, save
+states, the launcher and pause menu, headless PNG/WAV output.
