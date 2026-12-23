@@ -574,7 +574,210 @@ impl Cpu {
             Clv => { self.set_flag(OVERFLOW, false); 2 }
             Cld => { self.set_flag(DECIMAL, false); 2 }
             Sed => { self.set_flag(DECIMAL, true); 2 }
+
+            // Unofficial NMOS opcodes. The read-modify-write pairs do the
+            // memory operation, then the ALU operation on A with the result.
+            Slo => {
+                let a = self.combo_addr(opcode, bus);
+                let v = bus.read(a);
+                self.set_flag(CARRY, v & 0x80 != 0);
+                let r = v << 1;
+                bus.write(a, r);
+                self.a |= r;
+                self.set_nz(self.a);
+                CYCLES[opcode as usize]
+            }
+            Rla => {
+                let a = self.combo_addr(opcode, bus);
+                let v = bus.read(a);
+                let c = self.flag(CARRY) as u8;
+                self.set_flag(CARRY, v & 0x80 != 0);
+                let r = (v << 1) | c;
+                bus.write(a, r);
+                self.a &= r;
+                self.set_nz(self.a);
+                CYCLES[opcode as usize]
+            }
+            Sre => {
+                let a = self.combo_addr(opcode, bus);
+                let v = bus.read(a);
+                self.set_flag(CARRY, v & 1 != 0);
+                let r = v >> 1;
+                bus.write(a, r);
+                self.a ^= r;
+                self.set_nz(self.a);
+                CYCLES[opcode as usize]
+            }
+            Rra => {
+                let a = self.combo_addr(opcode, bus);
+                let v = bus.read(a);
+                let c = (self.flag(CARRY) as u8) << 7;
+                self.set_flag(CARRY, v & 1 != 0);
+                let r = (v >> 1) | c;
+                bus.write(a, r);
+                self.adc(r);
+                CYCLES[opcode as usize]
+            }
+            Dcp => {
+                let a = self.combo_addr(opcode, bus);
+                let r = bus.read(a).wrapping_sub(1);
+                bus.write(a, r);
+                self.compare(self.a, r);
+                CYCLES[opcode as usize]
+            }
+            Isb => {
+                let a = self.combo_addr(opcode, bus);
+                let r = bus.read(a).wrapping_add(1);
+                bus.write(a, r);
+                self.sbc(r);
+                CYCLES[opcode as usize]
+            }
+            Lax => {
+                let (v, extra) = match opcode {
+                    0xa7 => { let a = self.addr_zp(bus); (bus.read(a), 0) }
+                    0xb7 => { let a = self.addr_zpy(bus); (bus.read(a), 0) }
+                    0xaf => { let a = self.addr_abs(bus); (bus.read(a), 0) }
+                    0xbf => { let (a, c) = self.addr_aby(bus); (bus.read(a), c as u8) }
+                    0xa3 => { let a = self.addr_indx(bus); (bus.read(a), 0) }
+                    0xb3 => { let (a, c) = self.addr_indy(bus); (bus.read(a), c as u8) }
+                    _ => unreachable!(),
+                };
+                self.a = v;
+                self.x = v;
+                self.set_nz(v);
+                CYCLES[opcode as usize] + extra
+            }
+            Sax => {
+                let a = match opcode {
+                    0x87 => self.addr_zp(bus),
+                    0x97 => self.addr_zpy(bus),
+                    0x8f => self.addr_abs(bus),
+                    0x83 => self.addr_indx(bus),
+                    _ => unreachable!(),
+                };
+                bus.write(a, self.a & self.x);
+                CYCLES[opcode as usize]
+            }
+            Anc => {
+                let v = self.immediate(bus);
+                self.a &= v;
+                self.set_nz(self.a);
+                self.set_flag(CARRY, self.a & 0x80 != 0);
+                2
+            }
+            Alr => {
+                let v = self.immediate(bus);
+                let t = self.a & v;
+                self.set_flag(CARRY, t & 1 != 0);
+                self.a = t >> 1;
+                self.set_nz(self.a);
+                2
+            }
+            Arr => {
+                let v = self.immediate(bus);
+                let t = self.a & v;
+                self.a = (t >> 1) | ((self.flag(CARRY) as u8) << 7);
+                self.set_nz(self.a);
+                self.set_flag(CARRY, self.a & 0x40 != 0);
+                self.set_flag(OVERFLOW, ((self.a >> 6) ^ (self.a >> 5)) & 1 != 0);
+                2
+            }
+            Axs => {
+                let v = self.immediate(bus);
+                let t = self.a & self.x;
+                self.set_flag(CARRY, t >= v);
+                self.x = t.wrapping_sub(v);
+                self.set_nz(self.x);
+                2
+            }
+            Las => {
+                let (a, c) = self.addr_aby(bus);
+                let v = bus.read(a) & self.sp;
+                self.a = v;
+                self.x = v;
+                self.sp = v;
+                self.set_nz(v);
+                4 + c as u8
+            }
+            // Unstable stores: the value is ANDed with the target's high
+            // byte + 1, and a page cross replaces that high byte with it.
+            Shy => {
+                let base = self.addr_abs(bus);
+                self.unstable_store(bus, base, self.x, self.y);
+                5
+            }
+            Shx => {
+                let base = self.addr_abs(bus);
+                self.unstable_store(bus, base, self.y, self.x);
+                5
+            }
+            Sha => {
+                let base = if opcode == 0x93 {
+                    let zp = self.addr_zp(bus) as u8;
+                    self.read16_zero_page(bus, zp)
+                } else {
+                    self.addr_abs(bus)
+                };
+                self.unstable_store(bus, base, self.y, self.a & self.x);
+                CYCLES[opcode as usize]
+            }
+            Tas => {
+                let base = self.addr_abs(bus);
+                self.sp = self.a & self.x;
+                self.unstable_store(bus, base, self.y, self.sp);
+                5
+            }
+            Xaa => {
+                let v = self.immediate(bus);
+                self.a = (self.a | 0xee) & self.x & v;
+                self.set_nz(self.a);
+                2
+            }
+            Lxa => {
+                // Unstable; A = X = operand matches most chips (and
+                // blargg's instr_test).
+                let v = self.immediate(bus);
+                self.a = v;
+                self.x = self.a;
+                self.set_nz(self.a);
+                2
+            }
+            Jam => {
+                // The real CPU locks up until reset; stay on this opcode.
+                self.pc = self.pc.wrapping_sub(1);
+                2
+            }
         }
+    }
+
+    fn immediate(&mut self, bus: &mut impl Bus) -> u8 {
+        let v = bus.read(self.pc);
+        self.pc = self.pc.wrapping_add(1);
+        v
+    }
+
+    /// Address for the unofficial read-modify-write combinations (SLO, RLA,
+    /// SRE, RRA, DCP, ISB): their seven addressing modes by column.
+    fn combo_addr(&mut self, opcode: u8, bus: &mut impl Bus) -> u16 {
+        match opcode & 0x1f {
+            0x03 => self.addr_indx(bus),
+            0x13 => self.addr_indy(bus).0,
+            0x07 => self.addr_zp(bus),
+            0x17 => self.addr_zpx(bus),
+            0x0f => self.addr_abs(bus),
+            0x1f => self.addr_abx(bus).0,
+            0x1b => self.addr_aby(bus).0,
+            _ => unreachable!("not a combined RMW opcode: {opcode:#04x}"),
+        }
+    }
+
+    /// SHY/SHX/SHA/TAS: store `value & (high byte of base + 1)` at base +
+    /// `index`; on a page cross the stored value also becomes the high byte.
+    fn unstable_store(&mut self, bus: &mut impl Bus, base: u16, index: u8, value: u8) {
+        let addr = base.wrapping_add(index as u16);
+        let v = value & ((base >> 8) as u8).wrapping_add(1);
+        let addr = if (base ^ addr) & 0xff00 != 0 { (addr & 0x00ff) | ((v as u16) << 8) } else { addr };
+        bus.write(addr, v);
     }
 
     /// The read-operand group (LDA/AND/ORA/EOR/CMP/SBC share addressing).
@@ -657,6 +860,9 @@ enum Opcode {
     Jmp, JmpInd, Jsr, Rts, Rti,
     Bpl, Bmi, Bvc, Bvs, Bcc, Bcs, Bne, Beq,
     Clc, Sec, Cli, Sei, Clv, Cld, Sed,
+    // Unofficial.
+    Slo, Rla, Sre, Rra, Dcp, Isb, Lax, Sax, Anc, Alr, Arr, Axs, Las,
+    Shy, Shx, Sha, Tas, Xaa, Lxa, Jam,
 }
 
 impl Opcode {
@@ -726,7 +932,26 @@ impl Opcode {
             0xb8 => Clv,
             0xd8 => Cld,
             0xf8 => Sed,
-            _ => panic!("unimplemented 6502 opcode {opcode:#04x}"),
+            0x07 | 0x17 | 0x0f | 0x1f | 0x1b | 0x03 | 0x13 => Slo,
+            0x27 | 0x37 | 0x2f | 0x3f | 0x3b | 0x23 | 0x33 => Rla,
+            0x47 | 0x57 | 0x4f | 0x5f | 0x5b | 0x43 | 0x53 => Sre,
+            0x67 | 0x77 | 0x6f | 0x7f | 0x7b | 0x63 | 0x73 => Rra,
+            0xc7 | 0xd7 | 0xcf | 0xdf | 0xdb | 0xc3 | 0xd3 => Dcp,
+            0xe7 | 0xf7 | 0xef | 0xff | 0xfb | 0xe3 | 0xf3 => Isb,
+            0xa7 | 0xb7 | 0xaf | 0xbf | 0xa3 | 0xb3 => Lax,
+            0x87 | 0x97 | 0x8f | 0x83 => Sax,
+            0x0b | 0x2b => Anc,
+            0x4b => Alr,
+            0x6b => Arr,
+            0xcb => Axs,
+            0xbb => Las,
+            0x9c => Shy,
+            0x9e => Shx,
+            0x9f | 0x93 => Sha,
+            0x9b => Tas,
+            0x8b => Xaa,
+            0xab => Lxa,
+            0x02 | 0x12 | 0x22 | 0x32 | 0x42 | 0x52 | 0x62 | 0x72 | 0x92 | 0xb2 | 0xd2 | 0xf2 => Jam,
         }
     }
 }
@@ -759,6 +984,41 @@ mod tests {
         let mut cpu = Cpu::new();
         cpu.reset(bus);
         cpu
+    }
+
+    #[test]
+    fn every_opcode_decodes_and_runs() {
+        for op in 0..=255u8 {
+            let mut bus = TestBus::new();
+            bus.mem[0x8000] = op;
+            let mut cpu = Cpu::new();
+            cpu.pc = 0x8000;
+            let cycles = cpu.step(&mut bus);
+            assert!((2..=8).contains(&cycles), "opcode {op:#04x} took {cycles} cycles");
+        }
+    }
+
+    #[test]
+    fn unofficial_combinations() {
+        // LAX $10 ; SAX $11 ; DCP $12 ; ISB $13
+        let mut bus = TestBus::new();
+        bus.mem[0x8000..0x8008].copy_from_slice(&[0xa7, 0x10, 0x87, 0x11, 0xc7, 0x12, 0xe7, 0x13]);
+        bus.mem[0x10] = 0x5a;
+        bus.mem[0x12] = 0x5b;
+        bus.mem[0x13] = 0x0f;
+        let mut cpu = Cpu::new();
+        cpu.pc = 0x8000;
+        cpu.step(&mut bus);
+        assert_eq!((cpu.a, cpu.x), (0x5a, 0x5a));
+        cpu.x = 0x0f;
+        cpu.step(&mut bus);
+        assert_eq!(bus.mem[0x11], 0x0a);
+        cpu.step(&mut bus);
+        assert_eq!(bus.mem[0x12], 0x5a);
+        assert!(cpu.flag(ZERO) && cpu.flag(CARRY), "DCP compares A with the decremented value");
+        cpu.step(&mut bus);
+        assert_eq!(bus.mem[0x13], 0x10);
+        assert_eq!(cpu.a, 0x4a, "ISB subtracts the incremented value (carry set)");
     }
 
     #[test]
