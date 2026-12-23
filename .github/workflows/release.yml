@@ -136,7 +136,7 @@ jobs:
           awk -v v="$version" 'index($0, "## [" v "]") == 1 {on = 1; next} /^## / {on = 0} on' CHANGELOG.md > notes.md
           test -s notes.md || echo "eznes $version" > notes.md
       - name: Checksums
-        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+        run: cd dist && sha256sum -- ./* | sed "s| \*\?\./| |" > ../SHA256SUMS && mv ../SHA256SUMS . && cat SHA256SUMS
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
