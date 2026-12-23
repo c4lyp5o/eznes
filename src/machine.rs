@@ -103,7 +103,10 @@ impl Machine {
             0x0000..=0x1fff => self.ram[(addr as usize) & 0x07ff],
             0x2000..=0x3fff => self.ppu_read_register(addr & 7),
             0x4000..=0x4017 => match addr {
-                0x4015 => self.apu.read_status(),
+                0x4015 => {
+                    let cart = &self.cart;
+                    self.apu.read_status(&mut |a| cart.read_prg(a))
+                }
                 0x4016 => self.read_controller(0),
                 0x4017 => self.read_controller(1),
                 _ => 0,
@@ -129,7 +132,10 @@ impl Machine {
         match addr {
             0x0000..=0x1fff => self.ram[(addr as usize) & 0x07ff] = value,
             0x2000..=0x3fff => self.ppu_write_register(addr & 7, value),
-            0x4000..=0x4013 | 0x4015 | 0x4017 => self.apu.write(addr, value),
+            0x4000..=0x4013 | 0x4015 | 0x4017 => {
+                let cart = &self.cart;
+                self.apu.write(addr, value, &mut |a| cart.read_prg(a));
+            }
             0x4014 => {
                 self.dma_page = Some(value);
                 self.dma_offset = 0;
@@ -144,6 +150,12 @@ impl Machine {
             }
             0x4018..=0x401f => {}
             0x4020..=0xffff => {
+                // A bank switch under a playing DMC sample: let the APU fetch
+                // what it would have up to now from the old banks first.
+                if addr >= 0x8000 && self.apu.dmc_busy() {
+                    let cart = &self.cart;
+                    self.apu.sync(&mut |a| cart.read_prg(a));
+                }
                 self.cart.write_prg(addr, value);
                 self.mirroring = self.cart.mirroring;
             }
@@ -196,7 +208,8 @@ impl Machine {
             self.ppu.nmi_pending = false;
             cpu.set_nmi();
         }
-        self.apu.clock(dots as u64 / 3);
+        let cart = &self.cart;
+        self.apu.clock(dots as u64 / 3, &mut |a| cart.read_prg(a));
         let irq = self.apu.irq_pending() || self.cart.irq_pending();
         cpu.set_irq(irq);
     }
@@ -257,10 +270,13 @@ impl Machine {
     }
 
     pub fn drain_samples(&mut self) -> Vec<i16> {
-        self.apu.drain_samples()
+        let cart = &self.cart;
+        self.apu.drain_samples(&mut |a| cart.read_prg(a))
     }
 
-    const STATE_MAGIC: &'static [u8; 8] = b"EZNESST2";
+    const STATE_MAGIC: &'static [u8; 8] = b"EZNESST3";
+    /// The format before the DMC channel; still loads.
+    const STATE_MAGIC_V2: &'static [u8; 8] = b"EZNESST2";
 
     /// Serialize the whole machine for a save slot. The cartridge ROM is not
     /// included (the slot is tied to a ROM by name); mapper state, PRG/CHR RAM
@@ -271,7 +287,7 @@ impl Machine {
         w.u64(self.cart.rom_id);
         self.cpu.save(&mut w);
         self.ppu.save(&mut w);
-        self.apu.save(&mut w);
+        self.apu.save(&mut w, &mut |a| self.cart.read_prg(a));
         w.bytes(&self.ram);
         w.bytes(&self.controllers);
         w.bytes(&self.controller_shift);
@@ -289,7 +305,9 @@ impl Machine {
 
     pub fn load(&mut self, data: &[u8]) -> Result<(), String> {
         let mut r = crate::state::Reader::new(data);
-        if r.bytes(8)? != Self::STATE_MAGIC {
+        let magic = r.bytes(8)?;
+        let with_dmc = magic == Self::STATE_MAGIC;
+        if !with_dmc && magic != Self::STATE_MAGIC_V2 {
             return Err("not an eznes save state for this version (bad magic)".into());
         }
         let rom_id = r.u64()?;
@@ -299,7 +317,7 @@ impl Machine {
         }
         self.cpu.load(&mut r)?;
         self.ppu.load(&mut r)?;
-        self.apu.load(&mut r)?;
+        self.apu.load(&mut r, with_dmc)?;
         self.ram.copy_from_slice(r.bytes(2048)?);
         self.controllers.copy_from_slice(r.bytes(2)?);
         self.controller_shift.copy_from_slice(r.bytes(2)?);

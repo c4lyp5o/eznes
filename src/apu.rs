@@ -1,4 +1,5 @@
-//! NTSC RP2A03 APU: pulse, triangle and noise channels with a frame counter.
+//! NTSC RP2A03 APU: pulse, triangle, noise and DMC channels with a frame
+//! counter.
 //!
 //! The mixer is intentionally simple and deterministic. It produces mono PCM at
 //! 44.1 kHz for WAV capture; it is not a drop-in replacement for a cycle-exact
@@ -24,6 +25,14 @@ const TRIANGLE_TABLE: [u8; 32] = [
 const NOISE_PERIODS: [u16; 16] = [
     4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068,
 ];
+
+/// DMC output periods in CPU cycles (NTSC), by rate index.
+const DMC_RATES: [u16; 16] = [428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54];
+
+/// Frame-sequence length in CPU cycles: 4-step and 5-step mode. The
+/// position wraps to 0 at these.
+const SEQ4_LEN: u64 = 29830;
+const SEQ5_LEN: u64 = 37282;
 
 const CPU_HZ: u32 = 1_789_773;
 const SAMPLE_HZ: u32 = 44_100;
@@ -408,17 +417,159 @@ impl Noise {
     }
 }
 
+/// Delta modulation channel: 1-bit delta samples read from CPU memory.
+#[derive(Clone, Debug)]
+struct Dmc {
+    irq_enabled: bool,
+    looping: bool,
+    /// Output period (CPU cycles) and cycles left in the current one.
+    rate: u16,
+    timer: u16,
+    /// 7-bit output level.
+    level: u8,
+    sample_addr: u16,
+    sample_len: u16,
+    /// Next byte to fetch and bytes left in the sample.
+    addr: u16,
+    remaining: u16,
+    buffer: Option<u8>,
+    shift: u8,
+    /// Bits left in the output cycle (1..=8).
+    bits: u8,
+    silent: bool,
+    irq: bool,
+}
+
+impl Dmc {
+    fn new() -> Self {
+        Self {
+            irq_enabled: false,
+            looping: false,
+            rate: DMC_RATES[0],
+            timer: DMC_RATES[0],
+            level: 0,
+            sample_addr: 0xc000,
+            sample_len: 1,
+            addr: 0xc000,
+            remaining: 0,
+            buffer: None,
+            shift: 0,
+            bits: 8,
+            silent: true,
+            irq: false,
+        }
+    }
+
+    fn write_control(&mut self, value: u8) {
+        self.irq_enabled = value & 0x80 != 0;
+        self.looping = value & 0x40 != 0;
+        self.rate = DMC_RATES[(value & 0x0f) as usize];
+        if !self.irq_enabled {
+            self.irq = false;
+        }
+    }
+
+    fn enable(&mut self, on: bool, read: &mut impl FnMut(u16) -> u8) {
+        self.irq = false;
+        if !on {
+            self.remaining = 0;
+        } else if self.remaining == 0 {
+            self.addr = self.sample_addr;
+            self.remaining = self.sample_len;
+            self.fill(read);
+        }
+    }
+
+    /// The memory reader: refill an empty buffer from the sample.
+    fn fill(&mut self, read: &mut impl FnMut(u16) -> u8) {
+        if self.buffer.is_some() || self.remaining == 0 {
+            return;
+        }
+        self.buffer = Some(read(self.addr));
+        self.addr = if self.addr == 0xffff { 0x8000 } else { self.addr + 1 };
+        self.remaining -= 1;
+        if self.remaining == 0 {
+            if self.looping {
+                self.addr = self.sample_addr;
+                self.remaining = self.sample_len;
+            } else if self.irq_enabled {
+                self.irq = true;
+            }
+        }
+    }
+
+    /// The timer ran out: move the level by one delta bit.
+    fn clock_output(&mut self, read: &mut impl FnMut(u16) -> u8) {
+        self.timer = self.rate;
+        if !self.silent {
+            if self.shift & 1 != 0 {
+                if self.level <= 125 {
+                    self.level += 2;
+                }
+            } else if self.level >= 2 {
+                self.level -= 2;
+            }
+        }
+        self.shift >>= 1;
+        self.bits -= 1;
+        if self.bits == 0 {
+            self.bits = 8;
+            match self.buffer.take() {
+                Some(b) => {
+                    self.shift = b;
+                    self.silent = false;
+                }
+                None => self.silent = true,
+            }
+            self.fill(read);
+        }
+    }
+
+    /// Fetching or able to raise its IRQ.
+    fn busy(&self) -> bool {
+        self.remaining > 0 || self.buffer.is_some()
+    }
+}
+
+/// First-order filters at the output sample rate, like the NES's analog
+/// output stage: they remove the DC offset of the unipolar mixer.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct OutputFilter {
+    hp90: (f64, f64),
+    hp440: (f64, f64),
+    lp14k: f64,
+}
+
+impl OutputFilter {
+    fn coefficient(cutoff: f64) -> (f64, f64) {
+        let dt = 1.0 / SAMPLE_HZ as f64;
+        let rc = 1.0 / (2.0 * std::f64::consts::PI * cutoff);
+        (rc / (rc + dt), dt / (rc + dt))
+    }
+
+    fn run(&mut self, x: f64) -> f64 {
+        let high_pass = |(prev_in, prev_out): &mut (f64, f64), x: f64, a: f64| {
+            let y = a * (*prev_out + x - *prev_in);
+            *prev_in = x;
+            *prev_out = y;
+            y
+        };
+        let y = high_pass(&mut self.hp90, x, Self::coefficient(90.0).0);
+        let y = high_pass(&mut self.hp440, y, Self::coefficient(440.0).0);
+        self.lp14k += Self::coefficient(14_000.0).1 * (y - self.lp14k);
+        self.lp14k
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Apu {
     pulse1: Pulse,
     pulse2: Pulse,
     triangle: Triangle,
     noise: Noise,
+    dmc: Dmc,
+    /// CPU cycles into the current frame sequence (wraps at its length).
     frame_counter: u64,
-    /// `frame_counter` modulo the half-frame period and modulo the 4-step IRQ
-    /// period. Derived (not saved): they replace a division per CPU cycle.
-    half_phase: u32,
-    irq_phase: u32,
     five_step: bool,
     irq_inhibit: bool,
     frame_irq: bool,
@@ -431,13 +582,16 @@ pub struct Apu {
     /// Exact integer arithmetic, so the next sample point is one division
     /// away instead of a per-cycle float loop.
     sample_phase: u32,
+    /// The console's output filters: high-pass at 90 Hz and 440 Hz, then
+    /// low-pass at 14 kHz (state: last input and output of each).
+    filter: OutputFilter,
     pub samples: Vec<i16>,
     pub capture: bool,
     cpu_cycles: u64,
     apu_cycle: u64,
     /// The APU runs lazily: `clock` only counts cycles until `cpu_cycles`
-    /// reaches this point (the next frame IRQ clock), or until the CPU
-    /// touches the APU. Derived, not saved.
+    /// reaches this point (the next point an IRQ could be raised), or until
+    /// the CPU touches the APU. Derived, not saved.
     sync_at: u64,
 }
 
@@ -448,9 +602,8 @@ impl Apu {
             pulse2: Pulse::new(),
             triangle: Triangle::new(),
             noise: Noise::new(),
+            dmc: Dmc::new(),
             frame_counter: 0,
-            half_phase: 0,
-            irq_phase: 0,
             five_step: false,
             irq_inhibit: false,
             frame_irq: false,
@@ -459,6 +612,7 @@ impl Apu {
             triangle_enabled: false,
             noise_enabled: false,
             sample_phase: 0,
+            filter: OutputFilter::default(),
             samples: Vec::new(),
             capture: true,
             cpu_cycles: 0,
@@ -471,8 +625,9 @@ impl Apu {
         *self = Self::new();
     }
 
-    pub fn write(&mut self, addr: u16, value: u8) {
-        self.sync();
+    /// Write an APU register. `read` is CPU memory, for the DMC.
+    pub fn write(&mut self, addr: u16, value: u8, read: &mut impl FnMut(u16) -> u8) {
+        self.sync(read);
         // Register writes can move the frame IRQ; recompute it next clock.
         self.sync_at = 0;
         match addr {
@@ -490,6 +645,10 @@ impl Apu {
             0x400c => self.noise.write_control(value),
             0x400e => self.noise.write_period(value),
             0x400f => self.noise.write_length(value),
+            0x4010 => self.dmc.write_control(value),
+            0x4011 => self.dmc.level = value & 0x7f,
+            0x4012 => self.dmc.sample_addr = 0xc000 | (value as u16) << 6,
+            0x4013 => self.dmc.sample_len = (value as u16) << 4 | 1,
             0x4015 => {
                 self.pulse1_enabled = value & 1 != 0;
                 self.pulse2_enabled = value & 2 != 0;
@@ -503,64 +662,79 @@ impl Apu {
                 if !self.pulse2_enabled { self.pulse2.length = 0; }
                 if !self.triangle_enabled { self.triangle.length = 0; }
                 if !self.noise_enabled { self.noise.length = 0; }
+                self.dmc.enable(value & 0x10 != 0, read);
             }
             0x4017 => {
                 self.five_step = value & 0x80 != 0;
                 self.irq_inhibit = value & 0x40 != 0;
                 if self.irq_inhibit { self.frame_irq = false; }
                 self.frame_counter = 0;
-                self.sync_frame_phase();
+                // 5-step mode clocks the units at once.
+                if self.five_step {
+                    self.quarter_frame();
+                    self.half_frame();
+                }
             }
             _ => {}
         }
     }
 
-    pub fn read_status(&mut self) -> u8 {
-        self.sync();
+    pub fn read_status(&mut self, read: &mut impl FnMut(u16) -> u8) -> u8 {
+        self.sync(read);
         let mut value = 0u8;
         if self.pulse1.enabled && self.pulse1.length > 0 { value |= 1; }
         if self.pulse2.enabled && self.pulse2.length > 0 { value |= 2; }
         if self.triangle.enabled && self.triangle.length > 0 { value |= 4; }
         if self.noise.enabled && self.noise.length > 0 { value |= 8; }
+        if self.dmc.remaining > 0 { value |= 0x10; }
         if self.frame_irq { value |= 0x40; }
+        if self.dmc.irq { value |= 0x80; }
         self.frame_irq = false;
         value
     }
 
     pub fn irq_pending(&self) -> bool {
-        self.frame_irq && !self.irq_inhibit
+        (self.frame_irq && !self.irq_inhibit) || self.dmc.irq
+    }
+
+    /// The DMC may fetch from CPU memory: bank switches must sync first.
+    pub fn dmc_busy(&self) -> bool {
+        self.dmc.busy()
     }
 
     /// Advance by `cpu_cycles`. Equivalent to calling `tick_one` once per
     /// cycle, but the channel timers advance in runs that end at the next
     /// frame-sequencer clock or output sample, whichever is first.
     #[inline]
-    pub fn clock(&mut self, cpu_cycles: u64) {
+    pub fn clock(&mut self, cpu_cycles: u64, read: &mut impl FnMut(u16) -> u8) {
         self.cpu_cycles += cpu_cycles;
         if self.cpu_cycles >= self.sync_at {
-            self.sync();
+            self.sync(read);
         }
     }
 
     /// Bring the APU up to `cpu_cycles`.
-    pub fn sync(&mut self) {
-        self.run_to_cpu();
-        // The only output the CPU polls without touching a register is the
-        // frame IRQ, so the next forced sync is the next frame IRQ clock.
-        self.sync_at = self.apu_cycle + (29829 - self.irq_phase) as u64;
+    pub fn sync(&mut self, read: &mut impl FnMut(u16) -> u8) {
+        self.run_to_cpu(read);
+        // What the CPU sees without touching a register is the IRQ line, so
+        // the next forced sync is the next point an IRQ could be raised: the
+        // frame IRQ, or a DMC clock while its IRQ is armed.
+        let mut next = u64::MAX;
+        if !self.five_step && !self.irq_inhibit {
+            next = self.apu_cycle + (SEQ4_LEN - 2).saturating_sub(self.frame_counter).max(1);
+        }
+        if self.dmc.irq_enabled && self.dmc.busy() {
+            next = next.min(self.apu_cycle + self.dmc.timer as u64);
+        }
+        self.sync_at = next;
     }
 
-    fn run_to_cpu(&mut self) {
+    fn run_to_cpu(&mut self, read: &mut impl FnMut(u16) -> u8) {
         while self.apu_cycle < self.cpu_cycles {
             let remaining = (self.cpu_cycles - self.apu_cycle).min(u32::MAX as u64) as u32;
-            let quarter = self.quarter_period();
-            let to_half = if self.half_phase < quarter {
-                quarter - self.half_phase
-            } else {
-                2 * quarter - self.half_phase
-            };
-            let to_irq = 29829 - self.irq_phase;
-            let mut n = remaining.min(to_half).min(to_irq);
+            let step = self.next_step();
+            let to_step = (step - self.frame_counter) as u32;
+            let mut n = remaining.min(to_step).min(self.dmc.timer as u32);
 
             // The sample accumulator is stepped cycle by cycle so the float
             // sums (and the sample points) are exactly those of `tick_one`.
@@ -586,15 +760,13 @@ impl Apu {
             self.noise.advance_timer(n);
 
             self.frame_counter += n as u64;
-            self.half_phase += n;
-            if self.half_phase == quarter * 2 {
-                self.half_phase = 0;
+            if self.frame_counter == step {
+                self.frame_step();
             }
-            self.irq_phase += n;
-            if self.irq_phase == 29829 {
-                self.irq_phase = 0;
+            self.dmc.timer -= n as u16;
+            if self.dmc.timer == 0 {
+                self.dmc.clock_output(read);
             }
-            self.frame_sequencer(quarter);
 
             if sample {
                 let sample = self.mix();
@@ -603,42 +775,59 @@ impl Apu {
         }
     }
 
-    /// Quarter/half-frame clocks and the frame IRQ for the current phase.
+    /// Envelopes, the triangle's linear counter.
+    fn quarter_frame(&mut self) {
+        self.pulse1.clock_envelope();
+        self.pulse2.clock_envelope();
+        self.noise.clock_envelope();
+        self.triangle.clock_linear();
+    }
+
+    /// Length counters and sweeps.
+    fn half_frame(&mut self) {
+        self.pulse1.clock_sweep();
+        self.pulse2.clock_sweep();
+        self.pulse1.clock_length();
+        self.pulse2.clock_length();
+        self.triangle.clock_length();
+        self.noise.clock_length();
+    }
+
+    /// The next frame-sequence position with something to do.
     #[inline]
-    fn frame_sequencer(&mut self, quarter: u32) {
-        if self.half_phase == 0 || self.half_phase == quarter {
-            self.pulse1.clock_envelope();
-            self.pulse2.clock_envelope();
-            self.pulse1.clock_sweep();
-            self.pulse2.clock_sweep();
-            self.noise.clock_envelope();
-            self.triangle.clock_linear();
+    fn next_step(&self) -> u64 {
+        let steps: &[u64] = if self.five_step {
+            &[7457, 14913, 22371, 37281, SEQ5_LEN]
+        } else {
+            &[7457, 14913, 22371, SEQ4_LEN - 2, SEQ4_LEN - 1, SEQ4_LEN]
+        };
+        steps.iter().copied().find(|&s| s > self.frame_counter).unwrap_or(SEQ5_LEN)
+    }
+
+    /// The frame sequencer at `frame_counter` (one of `next_step`'s points).
+    fn frame_step(&mut self) {
+        let irq = !self.five_step && !self.irq_inhibit;
+        match (self.five_step, self.frame_counter) {
+            (_, 7457) | (_, 22371) => self.quarter_frame(),
+            (_, 14913) | (true, 37281) | (false, 29829) => {
+                self.quarter_frame();
+                self.half_frame();
+            }
+            _ => {}
         }
-        if self.half_phase == 0 {
-            self.pulse1.clock_length();
-            self.pulse2.clock_length();
-            self.triangle.clock_length();
-            self.noise.clock_length();
-        }
-        if !self.five_step && self.irq_phase == 0 && !self.irq_inhibit {
+        if irq && self.frame_counter >= SEQ4_LEN - 2 {
             self.frame_irq = true;
         }
-    }
-
-    fn quarter_period(&self) -> u32 {
-        if self.five_step { 37282 } else { 7457 }
-    }
-
-    fn sync_frame_phase(&mut self) {
-        let quarter = self.quarter_period() as u64;
-        self.half_phase = (self.frame_counter % (quarter * 2)) as u32;
-        self.irq_phase = (self.frame_counter % 29829) as u32;
+        let len = if self.five_step { SEQ5_LEN } else { SEQ4_LEN };
+        if self.frame_counter >= len {
+            self.frame_counter = 0;
+        }
     }
 
     /// One CPU cycle, the straightforward way. `clock` must stay equivalent;
     /// kept as the reference for the batching test.
     #[cfg(test)]
-    fn tick_one(&mut self) {
+    fn tick_one(&mut self, read: &mut impl FnMut(u16) -> u8) {
         // Pulse timers increment every APU cycle (CPU/2), triangle and noise
         // once per CPU cycle with their own half-rate periods. All channel
         // outputs are sampled at 44.1 kHz.
@@ -650,32 +839,16 @@ impl Apu {
         self.noise.clock_timer();
 
         self.frame_counter += 1;
-        // Frame sequencer: quarter frames at 240 Hz, half frames at 120 Hz.
-        let quarter = self.quarter_period();
-        self.half_phase += 1;
-        if self.half_phase == quarter * 2 {
-            self.half_phase = 0;
+        let at_step = matches!(
+            (self.five_step, self.frame_counter),
+            (_, 7457 | 14913 | 22371) | (false, 29828..=29830) | (true, 37281 | 37282)
+        );
+        if at_step {
+            self.frame_step();
         }
-        self.irq_phase += 1;
-        if self.irq_phase == 29829 {
-            self.irq_phase = 0;
-        }
-        if self.half_phase == 0 || self.half_phase == quarter {
-            self.pulse1.clock_envelope();
-            self.pulse2.clock_envelope();
-            self.pulse1.clock_sweep();
-            self.pulse2.clock_sweep();
-            self.noise.clock_envelope();
-            self.triangle.clock_linear();
-        }
-        if self.half_phase == 0 {
-            self.pulse1.clock_length();
-            self.pulse2.clock_length();
-            self.triangle.clock_length();
-            self.noise.clock_length();
-        }
-        if !self.five_step && self.irq_phase == 0 && !self.irq_inhibit {
-            self.frame_irq = true;
+        self.dmc.timer -= 1;
+        if self.dmc.timer == 0 {
+            self.dmc.clock_output(read);
         }
 
         if self.capture {
@@ -688,7 +861,16 @@ impl Apu {
         }
     }
 
-    fn mix(&self) -> i16 {
+    /// The mixer's output (0.0 to about 1.0), through the output filters,
+    /// as a sample.
+    fn mix(&mut self) -> i16 {
+        let x = self.mix_raw();
+        let y = self.filter.run(x);
+        (y * 2.5 * 32767.0).clamp(i16::MIN as f64, i16::MAX as f64) as i16
+    }
+
+    /// The nonlinear NES mixer: pulse and TND groups.
+    fn mix_raw(&self) -> f64 {
         let p1 = self.pulse1.output() as i32;
         let p2 = self.pulse2.output() as f64 * 0.8;
         let tri = self.triangle.output() as i32;
@@ -698,14 +880,14 @@ impl Apu {
         } else {
             0.0
         };
-        let tnd = tri as f64 / 8227.0 + noise as f64 / 12241.0;
+        let dmc = self.dmc.level as f64;
+        let tnd = tri as f64 / 8227.0 + noise as f64 / 12241.0 + dmc / 22638.0;
         let tnd_out = if tnd > 0.0 { 159.79 / (1.0 / tnd + 100.0) } else { 0.0 };
-        let mixed = (pulse_out + tnd_out) * 2.0;
-        ((mixed - 0.0) * 32767.0).clamp(i16::MIN as f64, i16::MAX as f64) as i16
+        pulse_out + tnd_out
     }
 
-    pub fn drain_samples(&mut self) -> Vec<i16> {
-        self.sync();
+    pub fn drain_samples(&mut self, read: &mut impl FnMut(u16) -> u8) -> Vec<i16> {
+        self.sync(read);
         std::mem::take(&mut self.samples)
     }
 }
@@ -758,12 +940,12 @@ impl Apu {
         Ok(())
     }
 
-    pub fn save(&self, w: &mut crate::state::Writer) {
+    pub fn save(&self, w: &mut crate::state::Writer, read: &mut impl FnMut(u16) -> u8) {
         if self.apu_cycle < self.cpu_cycles {
             // Save the state as if fully clocked, without disturbing `self`.
             let mut synced = self.clone();
-            synced.sync();
-            return synced.save(w);
+            synced.sync(read);
+            return synced.save(w, read);
         }
         Self::save_pulse(&self.pulse1, w);
         Self::save_pulse(&self.pulse2, w);
@@ -801,9 +983,31 @@ impl Apu {
         w.u64(self.apu_cycle);
         // Stored as the fraction of a sample, as earlier versions did.
         w.u64((self.sample_phase as f64 / CPU_HZ as f64).to_bits());
+        let d = &self.dmc;
+        w.bool(d.irq_enabled);
+        w.bool(d.looping);
+        w.u16(d.rate);
+        w.u16(d.timer);
+        w.u8(d.level);
+        w.u16(d.sample_addr);
+        w.u16(d.sample_len);
+        w.u16(d.addr);
+        w.u16(d.remaining);
+        w.bool(d.buffer.is_some());
+        w.u8(d.buffer.unwrap_or(0));
+        w.u8(d.shift);
+        w.u8(d.bits);
+        w.bool(d.silent);
+        w.bool(d.irq);
+        let f = &self.filter;
+        for v in [f.hp90.0, f.hp90.1, f.hp440.0, f.hp440.1, f.lp14k] {
+            w.u64(v.to_bits());
+        }
     }
 
-    pub fn load(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
+    /// Load a state; `with_dmc` is false for states from before the DMC
+    /// (format 2), whose frame counter also counted without wrapping.
+    pub fn load(&mut self, r: &mut crate::state::Reader, with_dmc: bool) -> Result<(), String> {
         Self::load_pulse(&mut self.pulse1, r)?;
         Self::load_pulse(&mut self.pulse2, r)?;
         self.triangle.enabled = r.bool()?;
@@ -840,7 +1044,38 @@ impl Apu {
         self.apu_cycle = r.u64()?;
         let fraction = f64::from_bits(r.u64()?);
         self.sample_phase = ((fraction * CPU_HZ as f64).round() as u32).min(CPU_HZ - 1);
-        self.sync_frame_phase();
+        if with_dmc {
+            let d = &mut self.dmc;
+            d.irq_enabled = r.bool()?;
+            d.looping = r.bool()?;
+            d.rate = r.u16()?;
+            d.timer = r.u16()?;
+            d.level = r.u8()?;
+            d.sample_addr = r.u16()?;
+            d.sample_len = r.u16()?;
+            d.addr = r.u16()?;
+            d.remaining = r.u16()?;
+            let full = r.bool()?;
+            let b = r.u8()?;
+            d.buffer = full.then_some(b);
+            d.shift = r.u8()?;
+            d.bits = r.u8()?;
+            d.silent = r.bool()?;
+            d.irq = r.bool()?;
+            if !DMC_RATES.contains(&d.rate) || d.timer == 0 || d.timer > d.rate || !(1..=8).contains(&d.bits) {
+                return Err("state: bad DMC timer".into());
+            }
+            let mut f = [0.0; 5];
+            for v in &mut f {
+                *v = f64::from_bits(r.u64()?);
+            }
+            self.filter = OutputFilter { hp90: (f[0], f[1]), hp440: (f[2], f[3]), lp14k: f[4] };
+        } else {
+            self.dmc = Dmc::new();
+            self.filter = OutputFilter::default();
+            let len = if self.five_step { SEQ5_LEN } else { SEQ4_LEN };
+            self.frame_counter %= len;
+        }
         self.sync_at = 0;
         Ok(())
     }
@@ -862,8 +1097,9 @@ mod tests {
         };
         let regs = [
             0x4000, 0x4001, 0x4002, 0x4003, 0x4004, 0x4005, 0x4006, 0x4007, 0x4008, 0x400a,
-            0x400b, 0x400c, 0x400e, 0x400f, 0x4015, 0x4017,
+            0x400b, 0x400c, 0x400e, 0x400f, 0x4010, 0x4011, 0x4012, 0x4013, 0x4015, 0x4017,
         ];
+        let mut mem = |a: u16| (a as u8).wrapping_mul(37) ^ (a >> 8) as u8;
         let mut fast = Apu::new();
         let mut slow = Apu::new();
         for _ in 0..20_000 {
@@ -871,22 +1107,22 @@ mod tests {
             if r % 3 == 0 {
                 let addr = regs[(r >> 8) as usize % regs.len()];
                 let value = (r >> 16) as u8;
-                fast.write(addr, value);
-                slow.write(addr, value);
+                fast.write(addr, value, &mut mem);
+                slow.write(addr, value, &mut mem);
             }
             let cycles = (r >> 32) % 200;
-            fast.clock(cycles);
+            fast.clock(cycles, &mut mem);
             for _ in 0..cycles {
                 slow.cpu_cycles += 1;
                 slow.apu_cycle += 1;
-                slow.tick_one();
+                slow.tick_one(&mut mem);
             }
             assert_eq!(fast.irq_pending(), slow.irq_pending());
         }
         let (mut a, mut b) = (crate::state::Writer::new(), crate::state::Writer::new());
-        fast.save(&mut a);
-        fast.sync();
-        slow.save(&mut b);
+        fast.save(&mut a, &mut mem);
+        fast.sync(&mut mem);
+        slow.save(&mut b, &mut mem);
         assert_eq!(a.bytes, b.bytes);
         assert_eq!(fast.samples, slow.samples);
         assert!(fast.samples.len() > 40_000);
@@ -895,30 +1131,90 @@ mod tests {
     #[test]
     fn status_reports_active_pulse_length() {
         let mut apu = Apu::new();
-        apu.write(0x4015, 0x01);
-        apu.write(0x4000, 0x80);
-        apu.write(0x4002, 0x80);
-        apu.write(0x4003, 0x08);
-        assert_eq!(apu.read_status() & 1, 1);
-        apu.write(0x4015, 0x00);
-        assert_eq!(apu.read_status() & 1, 0);
+        let mem = &mut |_| 0;
+        apu.write(0x4015, 0x01, mem);
+        apu.write(0x4000, 0x80, mem);
+        apu.write(0x4002, 0x80, mem);
+        apu.write(0x4003, 0x08, mem);
+        assert_eq!(apu.read_status(mem) & 1, 1);
+        apu.write(0x4015, 0x00, mem);
+        assert_eq!(apu.read_status(mem) & 1, 0);
     }
 
     #[test]
     fn frame_irq_sets_status_and_clears_on_read() {
         let mut apu = Apu::new();
-        apu.write(0x4017, 0x00);
-        apu.clock(40_000);
+        let mem = &mut |_| 0;
+        apu.write(0x4017, 0x00, mem);
+        apu.clock(40_000, mem);
         assert!(apu.irq_pending());
-        assert_ne!(apu.read_status() & 0x40, 0);
+        assert_ne!(apu.read_status(mem) & 0x40, 0);
         assert!(!apu.irq_pending());
     }
 
     #[test]
     fn capture_produces_expected_sample_rate_over_one_second() {
         let mut apu = Apu::new();
-        apu.clock(CPU_HZ as u64);
+        apu.clock(CPU_HZ as u64, &mut |_| 0);
         let count = apu.samples.len();
         assert!((count as i64 - 44_100).abs() < 100, "got {count} samples");
+    }
+
+    #[test]
+    fn dmc_plays_a_sample_and_raises_its_irq() {
+        let mut apu = Apu::new();
+        let mut fetched = Vec::new();
+        let mut mem = |a: u16| {
+            fetched.push(a);
+            0xff // all ones: the level climbs
+        };
+        apu.write(0x4011, 0x10, &mut mem);
+        apu.write(0x4010, 0x8f, &mut mem); // IRQ on, fastest rate (54 cycles)
+        apu.write(0x4012, 0x01, &mut mem); // $C040
+        apu.write(0x4013, 0x01, &mut mem); // 17 bytes
+        apu.write(0x4015, 0x10, &mut mem);
+        assert_ne!(apu.read_status(&mut mem) & 0x10, 0, "sample playing");
+        // 17 bytes x 8 bits x 54 cycles, and some slack.
+        apu.clock(17 * 8 * 54 + 1000, &mut mem);
+        assert!(apu.irq_pending());
+        let status = apu.read_status(&mut mem);
+        assert_eq!(status & 0x90, 0x80, "done, IRQ flagged");
+        assert!(apu.dmc.level > 0x10 + 100);
+        drop(mem);
+        assert_eq!(fetched.len(), 17);
+        assert_eq!(fetched[0], 0xc040);
+        assert_eq!(fetched[16], 0xc050);
+    }
+
+    #[test]
+    fn frame_sequence_follows_the_hardware_steps() {
+        let mut apu = Apu::new();
+        let mem = &mut |_| 0;
+        // Pulse 1 on, length index 1 (254), not halted: each half frame
+        // takes one off.
+        apu.write(0x4015, 0x01, mem);
+        apu.write(0x4000, 0x00, mem);
+        apu.write(0x4003, 0x08, mem);
+        apu.write(0x4017, 0x00, mem);
+        let length = |apu: &mut Apu| {
+            apu.sync(&mut |_| 0);
+            apu.pulse1.length
+        };
+        apu.clock(14912, mem);
+        assert_eq!(length(&mut apu), 254);
+        apu.clock(1, mem);
+        assert_eq!(length(&mut apu), 253, "first half frame at 14913");
+        apu.clock(29829 - 14913, mem);
+        assert_eq!(length(&mut apu), 252, "second at 29829");
+        assert!(apu.irq_pending(), "4-step mode flags the frame IRQ");
+        // 5-step mode clocks the length counter at once; bit 6 clears the
+        // IRQ, and 5-step mode raises none.
+        apu.write(0x4017, 0xc0, mem);
+        assert_eq!(length(&mut apu), 251);
+        assert!(!apu.irq_pending());
+        apu.write(0x4017, 0x80, mem);
+        apu.clock(100_000, mem);
+        apu.sync(mem);
+        assert!(!apu.irq_pending());
     }
 }
