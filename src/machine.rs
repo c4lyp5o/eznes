@@ -277,7 +277,20 @@ impl Machine {
         self.ppu_dots_run = 0;
         self.bus_cycles = 0;
         self.prg_write_at = 0;
-        self.ppu.tick(dots, &mut self.cart, self.mirroring, &mut self.frame_indexed);
+        // The CPU polls its IRQ line before an instruction's last cycle, so
+        // the cartridge's line is sampled there; one raised in the last
+        // cycle waits an instruction.
+        let cart_irq = if dots <= self.ppu.quiet_dots() {
+            // Nothing happens on the PPU side, so the line cannot change.
+            self.ppu.run_quiet(dots);
+            self.cart.irq_pending()
+        } else {
+            let last = dots.min(3);
+            self.ppu.tick(dots - last, &mut self.cart, self.mirroring, &mut self.frame_indexed);
+            let irq = self.cart.irq_pending();
+            self.ppu.tick(last, &mut self.cart, self.mirroring, &mut self.frame_indexed);
+            irq
+        };
         if self.ppu.nmi_pending {
             if self.ppu.nmi_delay {
                 // Raised by the instruction's last cycle (a $2000 write):
@@ -291,8 +304,7 @@ impl Machine {
         let cart = &self.cart;
         self.apu.clock(cycles.saturating_sub(self.apu_cycles_run) as u64, &mut |a| cart.read_prg(a));
         self.apu_cycles_run = 0;
-        let irq = self.apu.irq_pending() || self.cart.irq_pending();
-        cpu.set_irq(irq);
+        cpu.set_irq(self.apu.irq_pending() || cart_irq);
     }
 
     pub fn step_instruction(&mut self) {

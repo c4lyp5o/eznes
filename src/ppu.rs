@@ -590,7 +590,7 @@ impl Ppu {
     }
 
     /// A12 as seen by the cartridge during the sprite pattern fetches of dots
-    /// 257-320. The PPU fetches all eight slots every rendered line, using
+    /// 260-320. The PPU fetches all eight slots every rendered line, using
     /// tile $FF for empty slots, so MMC3 sees one edge per line even when no
     /// sprite is on it. Pattern data itself is read when the line is drawn.
     fn a12_sprite_fetches(&mut self, chr: &mut impl ChrBus) {
@@ -630,6 +630,25 @@ impl Ppu {
     /// current dot and then jumps straight to the next dot with an event.
     #[inline(always)]
     pub fn tick(&mut self, dots: u32, chr: &mut impl ChrBus, mirroring: Mirroring, out: &mut [u8]) {
+        if dots <= self.quiet_dots() {
+            // No event in [dot, dot + dots) and no line wrap.
+            self.dot += dots as u16;
+            return;
+        }
+        self.tick_events(dots, chr, mirroring, out);
+    }
+
+    /// Run `dots` that [`Ppu::quiet_dots`] says are quiet.
+    #[inline(always)]
+    pub fn run_quiet(&mut self, dots: u32) {
+        debug_assert!(dots <= self.quiet_dots());
+        self.dot += dots as u16;
+    }
+
+    /// How many dots the PPU can run from here with nothing happening (no
+    /// event, no line wrap): mapper-visible state cannot change in them.
+    #[inline(always)]
+    pub fn quiet_dots(&self) -> u32 {
         // First dot at or after the current one that has an event (dot 0 is
         // one only on visible lines, but treating it as one is harmless).
         // The line wraps when `dot` reaches 341, so 340 is the last dot that
@@ -637,20 +656,17 @@ impl Ppu {
         let limit: u32 = match self.dot {
             0 => 0,
             1 => 1,
+            2..=4 if self.scanline == 261 => 4,
             2..=256 => 256,
             257 => 257,
+            258..=260 => 260,
             d if self.scanline == 261 && d <= 304 => d.max(280) as u32,
-            258..=321 => 321,
+            261..=324 => 324,
             // The pre-render line may end a dot early (odd frames).
             _ if self.scanline == 261 => 339,
             _ => 340,
         };
-        if self.dot as u32 + dots <= limit {
-            // No event in [dot, dot + dots) and no line wrap.
-            self.dot += dots as u16;
-            return;
-        }
-        self.tick_events(dots, chr, mirroring, out);
+        limit.saturating_sub(self.dot as u32)
     }
 
     #[inline(never)]
@@ -659,7 +675,11 @@ impl Ppu {
         while remaining > 0 {
             if self.scanline < 240 && self.dot == 0 {
                 self.render_scanline(self.scanline as usize, chr, mirroring, out);
-            } else if self.scanline == 240 && self.dot == 0 && self.rendering_enabled() {
+            } else if self.scanline == 240 && self.dot == 0 {
+                // Fetching stops: the PPU bus goes back to showing v.
+                self.set_a12(chr, self.v & 0x1000 != 0);
+            }
+            if self.scanline == 240 && self.dot == 0 && self.rendering_enabled() {
                 // Line 240 is evaluated (during 239) though never drawn.
                 let size = if self.ppuctrl & 0x20 != 0 { 16 } else { 8 };
                 if !self.sprite_lines.valid || self.sprite_lines.height != size {
@@ -685,6 +705,11 @@ impl Ppu {
             }
 
             if self.rendering_enabled() {
+                if self.scanline == 261 && self.dot == 4 {
+                    // The pre-render line's first background pattern fetch:
+                    // after vblank, A12's first edge when BG is at $1000.
+                    self.set_a12(chr, self.ppuctrl & 0x10 != 0);
+                }
                 if self.scanline < 240 && self.dot == 256 {
                     self.increment_y();
                 }
@@ -694,8 +719,11 @@ impl Ppu {
                 if self.scanline < 240 || self.scanline == 261 {
                     if self.dot == 257 {
                         self.copy_x();
+                    } else if self.dot == 260 {
+                        // Dots 257-259 fetch nametable bytes (A12 low);
+                        // the first sprite pattern fetch drives A12 at 260.
                         self.a12_sprite_fetches(chr);
-                    } else if self.dot == 321 {
+                    } else if self.dot == 324 {
                         // Background prefetch of the next line's first tiles.
                         self.set_a12(chr, self.ppuctrl & 0x10 != 0);
                     }
@@ -708,10 +736,12 @@ impl Ppu {
             // Next dot on this line that has an event (341 = end of line).
             let next = match self.dot {
                 0 => 1,
+                1..=3 if self.scanline == 261 => 4,
                 1..=255 => 256,
                 256 => 257,
+                257..=259 => 260,
                 d if self.scanline == 261 && d < 304 => (d + 1).max(280),
-                d if d < 321 => 321,
+                d if d < 324 => 324,
                 d if self.scanline == 261 && d < 340 => 340,
                 _ => 341,
             };
@@ -950,8 +980,10 @@ mod tests {
     fn mmc3_sees_one_a12_edge_per_rendered_line_without_sprites() {
         // BG $0000, sprites $1000, no sprite on any line (Y = $FF).
         assert_eq!(a12_rises_per_frame(0x08, 0xff), 241);
-        // BG $1000, sprites $0000: the edge comes from the dot-321 prefetch.
-        assert_eq!(a12_rises_per_frame(0x10, 0xff), 241);
+        // BG $1000, sprites $0000: the edge comes from the dot-324 prefetch,
+        // plus one at the pre-render line's first fetch after vblank (when
+        // v has A12 low, as here).
+        assert_eq!(a12_rises_per_frame(0x10, 0xff), 242);
         // 8x16 sprites, BG $0000: empty slots fetch tile $FF from $1000.
         assert_eq!(a12_rises_per_frame(0x20, 0xff), 241);
         // Both tables at $0000: no edges at all.

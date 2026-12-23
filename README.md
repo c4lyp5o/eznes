@@ -140,7 +140,7 @@ Checked against the standard community test ROMs
 | blargg sprite_overflow_tests | 3 / 5 |
 | blargg apu_test | 8 / 8 |
 | blargg apu 2005 | 7 / 11 |
-| blargg mmc3_test_2 | 4 / 6 (6 tests the other MMC3 revision) |
+| blargg mmc3_test_2 | 5 / 6 (6 tests the other MMC3 revision) |
 | blargg ppu_tests 2005 | 4 / 5 |
 | blargg ppu_open_bus | 1 / 1 |
 | bisqwit test_ppu_read_buffer | 1 / 1 |

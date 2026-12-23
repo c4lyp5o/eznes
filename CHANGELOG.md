@@ -50,7 +50,10 @@
   instructions; blargg instr_timing passes).
 - MMC3 scanline IRQ: clocked by PPU A12 at the hardware's fetch times and
   from $2006/$2007, fixing split screens such as Super Mario Bros. 3's
-  status bar.
+  status bar. The IRQ lands on the right PPU dot in both pattern-table
+  layouts (blargg mmc3_test_2 scanline timing passes): the CPU samples the
+  line before an instruction's last cycle, and A12 follows the VRAM
+  address through vblank.
 - MMC1 PRG mode 2 mapped the wrong bank at $8000.
 - APU: the frame sequencer follows the hardware steps in both modes and
   restarts 3 or 4 cycles after a $4017 write, register accesses land on
