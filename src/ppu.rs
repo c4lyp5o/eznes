@@ -658,11 +658,12 @@ impl Ppu {
                 if self.scanline < 240 && self.dot == 256 {
                     self.increment_y();
                 }
-                if self.dot == 257 {
-                    self.copy_x();
-                }
+                // Vblank lines (240-260) are idle: no scroll copies there,
+                // so VRAM writes in vblank with rendering on land where
+                // they are aimed.
                 if self.scanline < 240 || self.scanline == 261 {
                     if self.dot == 257 {
+                        self.copy_x();
                         self.a12_sprite_fetches(chr);
                     } else if self.dot == 321 {
                         // Background prefetch of the next line's first tiles.

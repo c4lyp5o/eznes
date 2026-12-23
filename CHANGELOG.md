@@ -17,6 +17,9 @@
 
 ### Fixed
 
+- Nametable writes in vblank with rendering left on could land at the
+  start of the row: the horizontal scroll copy ran on vblank lines too.
+  Games that update a status bar or text this way lost letters.
 - CPU cycle counts for all addressing modes (nestest matches all 8991
   instructions; blargg instr_timing passes).
 - MMC3 scanline IRQ: clocked by PPU A12 at the hardware's fetch times and
