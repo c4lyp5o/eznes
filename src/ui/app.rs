@@ -24,7 +24,7 @@ use crate::cartridge::Cartridge;
 use crate::fb::Framebuffer;
 use crate::frame::{HEIGHT as NES_H, WIDTH as NES_W};
 use crate::machine::{Machine, button};
-use crate::pace::Pacer;
+use crate::pace::{Pacer, next_speed, speed_label};
 use crate::video::{Filter, Scaler};
 
 const W: usize = 512;
@@ -86,6 +86,8 @@ struct App {
     rewinding: bool,
     /// Tab was held on the last tick (fast-forward).
     fast: bool,
+    /// Speed multiplier chosen with F or the pause menu: 1, 2, 4 or 8.
+    boost: u32,
     layer: Layer,
     /// Bumped whenever `frame` changes, so the filter only reruns on a new
     /// picture.
@@ -223,6 +225,7 @@ impl App {
             speed: 0.0,
             pacer: Pacer::new(cfg.fps()),
             fast: false,
+            boost: 1,
             layer: Layer::None,
             frame_gen: 0,
             scaler: Scaler::new(cfg.filter),
@@ -299,6 +302,7 @@ impl App {
             "Screenshot".into(),
             status.into(),
             format!("Sound: {sound}"),
+            format!("Speed: {}", speed_label(self.boost)),
             format!("FPS cap: {cap}"),
             size_label(self.cfg.scale),
             format!("Filter: {}", self.cfg.filter.label()),
@@ -374,9 +378,17 @@ impl App {
         self.machine = m;
         self.rewind.clear();
         self.update_title();
+        // Every game starts at normal speed.
+        self.set_boost(1);
     }
 
-    /// "eznes 0.1.0", plus the game's name while one is loaded.
+    /// Run at `boost` times the frame-rate cap (no cap stays no cap).
+    fn set_boost(&mut self, boost: u32) {
+        self.boost = boost;
+        self.pacer.set_fps(self.cfg.fps() * boost as f64);
+    }
+
+    /// "eznes 1.0.0", plus the game's name while one is loaded.
     fn update_title(&mut self) {
         let mut title = format!("eznes {}", env!("CARGO_PKG_VERSION"));
         if self.machine.is_some()
@@ -419,7 +431,7 @@ impl App {
                     let _ = self.cfg.save();
                     self.refresh_launcher();
                 }
-                self.toast("Booting... (Esc opens the menu)");
+                self.toast("Arrows move, X/Z are A/B, Enter is Start. F speeds up, Esc opens the menu.");
             }
             Err(e) => self.toast(e),
         }
@@ -544,7 +556,7 @@ impl App {
         if let Some(sound) = &self.sound {
             // Fast-forwarded sound would only pile up behind the picture.
             let samples = m.drain_samples();
-            if !samples.is_empty() && !fast && !rewinding {
+            if !samples.is_empty() && !fast && !rewinding && self.boost == 1 {
                 sound.feed_mono(&samples);
             }
         }
@@ -571,6 +583,8 @@ impl App {
             format!("<< rewind, {:.0} s left", self.rewind.seconds())
         } else if self.fast {
             ">> fast-forward".into()
+        } else if self.boost > 1 {
+            format!(">> speed x{}", self.boost)
         } else {
             match self.cfg.fps_cap {
                 0 => "no cap".into(),
@@ -609,6 +623,12 @@ impl App {
         let foot = "Up/Down select   Enter choose   mouse works too";
         let fw = draw::text_width(foot, 1) as i32;
         draw::text(&mut self.fb, (W as i32 - fw) / 2, H as i32 - 20, foot, color::DIM, 1);
+        if self.cfg.rom.is_none() {
+            // First run: say what to do, above the footer.
+            let hint = "New here? Choose a game: any .nes or .zip ROM file. Controls lists every key.";
+            let hw = draw::text_width(hint, 1) as i32;
+            draw::text(&mut self.fb, (W as i32 - hw) / 2, H as i32 - 36, hint, color::TEXT, 1);
+        }
     }
 
     fn draw_help(&mut self) {
@@ -706,21 +726,25 @@ impl App {
                 self.refresh_pause();
             }
             6 => {
-                self.cfg.fps_cap = self.cfg.next_fps_cap();
-                self.pacer.set_fps(self.cfg.fps());
-                let _ = self.cfg.save();
+                self.set_boost(next_speed(self.boost));
                 self.refresh_pause();
             }
             7 => {
+                self.cfg.fps_cap = self.cfg.next_fps_cap();
+                self.set_boost(self.boost);
+                let _ = self.cfg.save();
+                self.refresh_pause();
+            }
+            8 => {
                 let s = self.next_scale();
                 self.set_scale(s);
                 self.refresh_pause();
             }
-            8 => {
+            9 => {
                 self.next_filter();
                 self.refresh_pause();
             }
-            9 => self.screen = Screen::Help,
+            10 => self.screen = Screen::Help,
             _ => {
                 self.set_machine(None);
                 self.refresh_launcher();
@@ -865,8 +889,8 @@ impl App {
             }
             Screen::Running => {
                 let pressed = |k| self.win.is_key_pressed(k, KeyRepeat::No);
-                let (save, load, shot, filter) =
-                    (pressed(Key::F5), pressed(Key::F9), pressed(Key::F12), pressed(Key::F2));
+                let (save, load, shot, filter, speed) =
+                    (pressed(Key::F5), pressed(Key::F9), pressed(Key::F12), pressed(Key::F2), pressed(Key::F));
                 if save {
                     self.save_slot(1);
                 }
@@ -879,6 +903,11 @@ impl App {
                 if filter {
                     self.next_filter();
                     self.toast(format!("Filter: {}", self.cfg.filter.label()));
+                }
+                if speed {
+                    self.set_boost(next_speed(self.boost));
+                    let sound = if self.boost > 1 { " (sound off)" } else { "" };
+                    self.toast(format!("Speed: {}{sound}", speed_label(self.boost)));
                 }
                 if self.win.is_key_pressed(Key::Escape, KeyRepeat::No)
                     || self.win.is_key_pressed(Key::P, KeyRepeat::No)

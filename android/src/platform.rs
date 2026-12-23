@@ -24,6 +24,8 @@ fn android_main(android: AndroidApp) {
     let mut screen = (0usize, 0usize);
     let mut resumed = false;
     let mut sound: Option<Sound> = None;
+    // Sound that failed to open is tried again only after the next Resume.
+    let mut sound_failed = false;
     let mut quit = false;
     // Android 13 and newer also hand Back to EzActivity's callback, which
     // `java::take_back` reads; the key event would make it count twice.
@@ -45,6 +47,7 @@ fn android_main(android: AndroidApp) {
                 MainEvent::TerminateWindow { .. } => window = None,
                 MainEvent::Resume { .. } => {
                     resumed = true;
+                    sound_failed = false;
                     if let Some(a) = &mut app {
                         a.resume();
                     }
@@ -107,10 +110,13 @@ fn android_main(android: AndroidApp) {
         }
 
         // Sound follows the setting.
-        if app.sound_on() && sound.is_none() {
+        if app.sound_on() && sound.is_none() && !sound_failed {
             match Sound::open() {
                 Ok(s) => sound = Some(s),
-                Err(e) => log::warn!("no sound: {e}"),
+                Err(e) => {
+                    log::warn!("no sound: {e}");
+                    sound_failed = true;
+                }
             }
         } else if !app.sound_on() {
             sound = None;
@@ -159,6 +165,7 @@ fn key_of(code: Keycode) -> Option<Key> {
         Keycode::ButtonY => Key::North,
         Keycode::ButtonStart => Key::Start,
         Keycode::ButtonSelect => Key::Select,
+        Keycode::ButtonR1 | Keycode::ButtonL1 => Key::Speed,
         Keycode::Back | Keycode::Escape | Keycode::ButtonMode | Keycode::Menu => Key::Back,
         _ => return None,
     })

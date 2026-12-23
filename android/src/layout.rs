@@ -62,6 +62,8 @@ pub struct Layout {
     pub select: Pill,
     pub start: Pill,
     pub menu: Pill,
+    /// The speed button: normal, x2, x4, x8.
+    pub fast: Pill,
 }
 
 impl Layout {
@@ -127,12 +129,16 @@ impl Layout {
                 Pill { x: mid + gap / 2, y, w: pill_w, h: pill_h },
             )
         };
-        let menu = if landscape {
-            Pill { x: margin as i32 / 2, y: margin as i32 / 2, w: pill_w, h: pill_h }
+        // Menu top right, speed top left: of the screen in landscape, of the
+        // control area in portrait.
+        let (left, right, top) = if landscape {
+            (margin as i32 / 2, cw as i32 - margin as i32 / 2, margin as i32 / 2)
         } else {
-            Pill { x: (zx + zw) as i32 - pill_w as i32 - margin as i32 / 2, y: zy as i32 + margin as i32 / 2, w: pill_w, h: pill_h }
+            (zx as i32 + margin as i32 / 2, (zx + zw) as i32 - margin as i32 / 2, zy as i32 + margin as i32 / 2)
         };
-        Layout { canvas: (cw, ch), game: (gx, gy), scale, dpad, a, b, select, start, menu }
+        let menu = Pill { x: right - pill_w as i32, y: top, w: pill_w, h: pill_h };
+        let fast = Pill { x: left, y: top, w: pill_w, h: pill_h };
+        Layout { canvas: (cw, ch), game: (gx, gy), scale, dpad, a, b, select, start, menu, fast }
     }
 
     /// The NES buttons a finger at (x, y) presses.
@@ -172,6 +178,10 @@ impl Layout {
     /// Whether (x, y) is on the menu button.
     pub fn on_menu(&self, x: f32, y: f32) -> bool {
         self.menu.hit(x, y, self.a.r * 0.3)
+    }
+
+    pub fn on_fast(&self, x: f32, y: f32) -> bool {
+        self.fast.hit(x, y, self.a.r * 0.3)
     }
 }
 
@@ -221,7 +231,7 @@ mod tests {
             for c in [l.dpad, l.a, l.b] {
                 assert!(clear(c.x - c.r, c.x + c.r), "{w}x{h} {c:?}");
             }
-            for p in [l.select, l.start, l.menu] {
+            for p in [l.select, l.start, l.menu, l.fast] {
                 assert!(clear(p.x as f32, (p.x + p.w as i32) as f32), "{w}x{h} {p:?}");
             }
         }

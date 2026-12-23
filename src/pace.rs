@@ -7,6 +7,20 @@ use std::time::{Duration, Instant};
 /// NTSC NES frame rate: 1,789,773 CPU Hz / 29,780.5 CPU cycles per frame.
 pub const NES_FPS: f64 = 60.0988;
 
+/// Fast-forward speeds, in the order a speed button steps through them.
+pub const SPEEDS: [u32; 4] = [1, 2, 4, 8];
+
+/// The speed after `speed` (8x wraps back to normal).
+pub fn next_speed(speed: u32) -> u32 {
+    let i = SPEEDS.iter().position(|&s| s == speed).unwrap_or(0);
+    SPEEDS[(i + 1) % SPEEDS.len()]
+}
+
+/// "normal" or "x4", for menus and messages.
+pub fn speed_label(speed: u32) -> String {
+    if speed <= 1 { "normal".into() } else { format!("x{speed}") }
+}
+
 /// How far behind the pacer may fall before it gives up catching up (after a
 /// stall, a menu or a slow host) and starts counting afresh from now.
 const MAX_LAG: Duration = Duration::from_millis(250);
@@ -78,6 +92,17 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speeds_step_up_and_wrap() {
+        assert_eq!(next_speed(1), 2);
+        assert_eq!(next_speed(2), 4);
+        assert_eq!(next_speed(4), 8);
+        assert_eq!(next_speed(8), 1);
+        assert_eq!(next_speed(3), 2, "an unknown speed starts over");
+        assert_eq!(speed_label(1), "normal");
+        assert_eq!(speed_label(8), "x8");
+    }
 
     #[test]
     fn counts_frames_due_from_the_wall_clock() {

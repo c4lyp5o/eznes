@@ -9,7 +9,7 @@ use eznes::cartridge::Cartridge;
 use eznes::fb::Framebuffer;
 use eznes::frame::{HEIGHT as NES_H, WIDTH as NES_W};
 use eznes::machine::{Machine, button};
-use eznes::pace::{NES_FPS, Pacer};
+use eznes::pace::{NES_FPS, Pacer, next_speed, speed_label};
 use eznes::ui::config::write_file;
 use eznes::ui::draw::{self, color};
 use eznes::ui::widgets::{Event, Menu, UiKey};
@@ -42,6 +42,8 @@ pub enum Key {
     North,
     Start,
     Select,
+    /// A shoulder button: steps the speed (normal, x2, x4, x8).
+    Speed,
     /// The system back button, Escape, or a pad's Back/Mode button.
     Back,
 }
@@ -70,7 +72,28 @@ enum Screen {
 }
 
 /// Pause-menu items, in order.
-const MENU: [&str; 7] = ["Resume", "Save state", "Load state", "Reset game", "Games", "Filter", "Sound"];
+const MENU: [&str; 9] = [
+    "Resume",
+    "Save state",
+    "Load state",
+    "Speed",
+    "Change game",
+    "Reset game",
+    "Filter",
+    "Sound",
+    "How to play",
+];
+
+/// The first-play card, also under "How to play" in the menu.
+const TIPS: [&str; 7] = [
+    "D-pad, A, B: play the game",
+    "START: start or pause it",
+    ">>: speed up (x2, x4, x8)",
+    "MENU: save, load, change game",
+    "A gamepad works too.",
+    "Your place is kept when you leave.",
+    "",
+];
 
 pub struct App {
     store: Store,
@@ -91,8 +114,12 @@ pub struct App {
     /// The game picture at the layout's scale, redone when frames run.
     picture: Option<Vec<u32>>,
     /// The touch controls drawn on black, for the buttons held (None when
-    /// hidden); redrawn only when that changes.
-    backdrop: Option<(Option<u8>, Framebuffer)>,
+    /// hidden) and the speed; redrawn only when those change.
+    backdrop: Option<((Option<u8>, u32), Framebuffer)>,
+    /// Fast-forward: 1 (normal), 2, 4 or 8.
+    speed: u32,
+    /// The "How to play" card is up; the game waits under it.
+    tips: bool,
     pacer: Pacer,
     touches: Vec<(i32, f32, f32)>,
     /// Where a touch on a menu started, for dragging through long lists.
@@ -132,6 +159,8 @@ impl App {
             fb: Framebuffer::new(cw, ch),
             picture: None,
             backdrop: None,
+            speed: 1,
+            tips: false,
             pacer: Pacer::new(NES_FPS),
             touches: Vec::new(),
             drag: None,
@@ -197,6 +226,7 @@ impl App {
             .map(|&item| match item {
                 "Filter" => format!("Filter: {}", self.settings.filter.label()),
                 "Sound" => sound_label(self.settings.sound),
+                "Speed" => format!("Speed: {}", speed_label(self.speed)),
                 other => other.to_string(),
             })
             .collect();
@@ -206,9 +236,9 @@ impl App {
 
     fn refresh_library(&mut self) {
         self.library_roms = self.store.library();
-        let mut items = vec!["Open a ROM file...".to_string()];
+        let mut items = vec!["+ Add a game...".to_string()];
         items.extend(self.library_roms.iter().map(|p| {
-            p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+            p.file_stem().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
         }));
         self.library.set_items(items);
     }
@@ -249,8 +279,32 @@ impl App {
         self.store.touch(rom);
         self.screen = Screen::Playing;
         self.picture = None;
-        self.pacer.reset();
+        self.set_speed(1);
+        if !self.settings.tips_seen {
+            self.tips = true;
+        }
         true
+    }
+
+    /// Run at `speed` times the NES's own rate.
+    fn set_speed(&mut self, speed: u32) {
+        self.speed = speed;
+        self.pacer = Pacer::new(NES_FPS * speed as f64);
+    }
+
+    fn step_speed(&mut self) {
+        self.set_speed(next_speed(self.speed));
+        let sound = if self.speed > 1 && self.settings.sound { " (sound off)" } else { "" };
+        self.toast(format!("Speed: {}{sound}", speed_label(self.speed)));
+    }
+
+    fn close_tips(&mut self) {
+        if self.tips {
+            self.tips = false;
+            self.settings.tips_seen = true;
+            self.save_settings();
+            self.pacer.reset();
+        }
     }
 
     /// Write the game's battery RAM if it changed.
@@ -290,13 +344,14 @@ impl App {
 
     /// Run the frames that are due, if a game is playing.
     pub fn tick(&mut self) {
-        if self.screen != Screen::Playing {
+        if self.screen != Screen::Playing || self.tips {
             return;
         }
         let pad = self.pad();
         let Some(m) = self.machine.as_mut() else { return };
         m.set_controller(0, pad);
-        let due = self.pacer.due().min(4);
+        // A few frames at most per pass, so input stays fresh at any speed.
+        let due = self.pacer.due().min(2 + 2 * u64::from(self.speed));
         for _ in 0..due {
             m.step_frame();
         }
@@ -304,7 +359,10 @@ impl App {
         if due > 0 {
             self.picture = None;
             let samples = m.drain_samples();
-            self.samples.extend_from_slice(&samples);
+            // Sped-up sound would only pile up behind the picture.
+            if self.speed == 1 {
+                self.samples.extend_from_slice(&samples);
+            }
         }
         if self.battery_checked.elapsed() >= Duration::from_secs(2) {
             self.flush_battery();
@@ -313,13 +371,14 @@ impl App {
 
     /// Sleep until the next frame is due (only while playing).
     pub fn wait(&mut self) {
-        if self.screen == Screen::Playing {
+        if self.playing() {
             self.pacer.wait();
         }
     }
 
+    /// A game is running (not paused, not under the "How to play" card).
     pub fn playing(&self) -> bool {
-        self.screen == Screen::Playing
+        self.screen == Screen::Playing && !self.tips
     }
 
     /// What the touch controls and gamepad hold, as NES buttons.
@@ -342,10 +401,21 @@ impl App {
     }
 
     fn touch_game(&mut self, t: Touch) {
+        if self.tips {
+            // Any tap puts the card away.
+            if let Touch::Up { .. } = t {
+                self.close_tips();
+            }
+            return;
+        }
         match t {
             Touch::Down { id, x, y } => {
                 if self.layout.on_menu(x, y) {
                     self.open_menu();
+                    return;
+                }
+                if self.layout.on_fast(x, y) {
+                    self.step_speed();
                     return;
                 }
                 self.touches.retain(|&(i, ..)| i != id);
@@ -406,6 +476,12 @@ impl App {
         if k != Key::Back {
             self.show_touch = false;
         }
+        if self.screen == Screen::Playing && self.tips {
+            if down {
+                self.close_tips();
+            }
+            return true;
+        }
         if self.screen == Screen::Playing {
             let bit = match k {
                 Key::Up => button::UP,
@@ -419,6 +495,12 @@ impl App {
                 Key::Back => {
                     if down {
                         self.open_menu();
+                    }
+                    return true;
+                }
+                Key::Speed => {
+                    if down {
+                        self.step_speed();
                     }
                     return true;
                 }
@@ -541,9 +623,14 @@ impl App {
         }
     }
 
+    /// Menu items by name, so their order can change freely.
+    fn item(i: usize) -> Option<&'static str> {
+        MENU.get(i).copied()
+    }
+
     fn menu_item(&mut self, i: usize) {
         let rom = self.settings.rom.clone();
-        match MENU.get(i).copied() {
+        match Self::item(i) {
             Some("Resume") => self.play(),
             Some("Save state") => {
                 if let (Some(m), Some(rom)) = (&self.machine, &rom) {
@@ -567,13 +654,21 @@ impl App {
                 }
                 self.play();
             }
+            Some("Speed") => {
+                self.set_speed(next_speed(self.speed));
+                self.refresh_menu();
+            }
+            Some("How to play") => {
+                self.tips = true;
+                self.screen = Screen::Playing;
+            }
             Some("Reset game") => {
                 if let Some(rom) = rom {
                     self.boot(&rom, false);
                     self.toast("Game reset");
                 }
             }
-            Some("Games") => {
+            Some("Change game") => {
                 self.refresh_library();
                 self.library.selected = 0;
                 self.screen = Screen::Library;
@@ -602,12 +697,12 @@ impl App {
         let l = self.layout;
         if self.screen == Screen::Playing {
             // The controls never overlap the picture: copy them in whole.
-            let key = self.show_touch.then(|| self.pad());
+            let key = (self.show_touch.then(|| self.pad()), self.speed);
             if self.backdrop.as_ref().is_none_or(|(k, _)| *k != key) {
                 let (cw, ch) = l.canvas;
                 let mut layer = Framebuffer::new(cw, ch);
-                if let Some(pressed) = key {
-                    overlay::controls(&mut layer, &l, pressed, false);
+                if let (Some(pressed), speed) = key {
+                    overlay::controls(&mut layer, &l, pressed, speed);
                 }
                 self.backdrop = Some((key, layer));
             }
@@ -621,7 +716,11 @@ impl App {
             self.draw_picture();
         }
         match self.screen {
-            Screen::Playing => {}
+            Screen::Playing => {
+                if self.tips {
+                    self.draw_tips();
+                }
+            }
             Screen::Menu => {
                 let (cw, ch) = l.canvas;
                 draw::shade(&mut self.fb, 0, 0, cw, ch, color::BG, 170);
@@ -632,7 +731,7 @@ impl App {
                 if self.machine.is_none() {
                     self.draw_library();
                 }
-                self.banner("Choose a ROM (.nes or .zip)...");
+                self.banner("Pick a .nes or .zip file...");
             }
         }
         self.draw_toast();
@@ -664,11 +763,28 @@ impl App {
         self.library.min_width = (cw * 3 / 4).min(draw::text_width("x", 2) * 40);
         let rows = (ch.saturating_sub(140) / draw::line_height(2)).clamp(3, 14);
         self.library.draw(&mut self.fb, rows, 2, false);
+        let sub = "NES emulator";
+        let sw = draw::text_width(sub, 2) as i32;
+        let below = 24 + draw::line_height(big) as i32;
+        draw::text(&mut self.fb, (cw as i32 - sw) / 2, below, sub, color::DIM, 2);
         if self.library_roms.is_empty() {
-            let hint = "Tap Open, then pick a .nes or .zip file";
-            let hw = draw::text_width(hint, 1) as i32;
-            draw::text(&mut self.fb, (cw as i32 - hw) / 2, ch as i32 - 28, hint, color::DIM, 1);
+            // First run: what to do, under the title.
+            let lh = draw::line_height(2) as i32;
+            for (i, line) in ["Your games appear here.", "Tap + Add a game and pick", "a .nes or .zip file."].iter().enumerate() {
+                let w = draw::text_width(line, 2) as i32;
+                draw::text(&mut self.fb, (cw as i32 - w) / 2, below + lh * (2 + i as i32), line, color::TEXT, 2);
+            }
         }
+    }
+
+    fn draw_tips(&mut self) {
+        let (cw, ch) = self.layout.canvas;
+        draw::shade(&mut self.fb, 0, 0, cw, ch, color::BG, 150);
+        let lines: Vec<String> = TIPS.iter().map(|s| s.to_string()).chain(["Tap to play".to_string()]).collect();
+        let rows = lines.len();
+        let mut card = Menu::new("How to play", lines);
+        card.highlight = false;
+        card.draw(&mut self.fb, rows, 2, true);
     }
 
     fn banner(&mut self, msg: &str) {
@@ -757,6 +873,9 @@ mod tests {
             }
             app.picture = None;
             app.toast = None;
+            ppm(&mut app, "tips");
+            app.close_tips();
+            app.set_speed(4);
             let d = app.layout.dpad;
             app.touch(Touch::Down { id: 1, x: d.x + d.r * 0.8, y: d.y });
             let a = app.layout.a;
@@ -764,7 +883,7 @@ mod tests {
             ppm(&mut app, "playing");
             app.open_menu();
             ppm(&mut app, "menu");
-            app.menu_item(4);
+            app.menu_item(MENU.iter().position(|&m| m == "Change game").unwrap());
             ppm(&mut app, "library");
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -778,6 +897,7 @@ mod tests {
             let dir = temp_store("cost");
             let rom = tiny_rom(&dir);
             let mut app = App::new(dir.clone(), canvas);
+            app.settings.tips_seen = true;
             app.boot(&rom, false);
             let n = 600;
             let (mut run, mut draw) = (Duration::ZERO, Duration::ZERO);
@@ -801,7 +921,7 @@ mod tests {
         let mut app = App::new(dir.clone(), (1200, 540));
         assert_eq!(app.screen, Screen::Library);
         app.draw();
-        // Choosing "Open a ROM file..." with a pad.
+        // Choosing "+ Add a game..." with a pad.
         assert!(app.key(Key::South, true));
         assert_eq!(app.take_requests(), [Request::OpenPicker]);
         assert!(app.waiting_for_picker());
@@ -820,6 +940,12 @@ mod tests {
         app.key(Key::South, true);
         app.take_requests();
         app.picked(Picked::File(rom.clone()));
+        // The first game opens with the "How to play" card; a tap closes it
+        // for good.
+        assert!(!app.playing());
+        app.draw();
+        app.touch(Touch::Down { id: 1, x: 10.0, y: 10.0 });
+        app.touch(Touch::Up { id: 1, x: 10.0, y: 10.0 });
         assert!(app.playing());
         std::thread::sleep(Duration::from_millis(60));
         app.tick();
@@ -830,7 +956,7 @@ mod tests {
         assert!(app.store.resume(&rom).exists());
 
         let app = App::new(dir.clone(), (540, 1200));
-        assert!(app.playing(), "boots the last game");
+        assert!(app.playing(), "boots the last game, without the card");
         assert_eq!(app.machine.as_ref().unwrap().frames_run, frames, "where it was left");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -854,6 +980,7 @@ mod tests {
         let dir = temp_store("touch");
         let rom = tiny_rom(&dir);
         let mut app = App::new(dir.clone(), (1200, 540));
+        app.settings.tips_seen = true;
         app.boot(&rom, false);
         let a = app.layout.a;
         app.touch(Touch::Down { id: 1, x: a.x, y: a.y });
@@ -878,16 +1005,43 @@ mod tests {
     }
 
     #[test]
+    fn the_speed_button_steps_through_the_speeds() {
+        let dir = temp_store("speed");
+        let rom = tiny_rom(&dir);
+        let mut app = App::new(dir.clone(), (540, 1200));
+        app.settings.tips_seen = true;
+        app.boot(&rom, false);
+        let f = app.layout.fast;
+        let (x, y) = ((f.x + 4) as f32, (f.y + 4) as f32);
+        let mut seen = vec![app.speed];
+        for id in 0..4 {
+            app.touch(Touch::Down { id, x, y });
+            app.touch(Touch::Up { id, x, y });
+            seen.push(app.speed);
+        }
+        assert_eq!(seen, [1, 2, 4, 8, 1]);
+        assert_eq!(app.pad(), 0, "the speed button is not a game button");
+        // A shoulder button does the same; a new game starts at normal.
+        app.key(Key::Speed, true);
+        assert_eq!(app.speed, 2);
+        app.boot(&rom, false);
+        assert_eq!(app.speed, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn the_menu_saves_and_loads_state_and_cycles_the_filter() {
         let dir = temp_store("menu");
         let rom = tiny_rom(&dir);
         let mut app = App::new(dir.clone(), (1200, 540));
+        app.settings.tips_seen = true;
         app.boot(&rom, false);
         app.open_menu();
         app.menu_item(1);
         assert!(app.store.state(&rom).exists());
         app.open_menu();
-        app.menu_item(5);
+        let filter = MENU.iter().position(|&m| m == "Filter").unwrap();
+        app.menu_item(filter);
         assert_eq!(app.settings.filter, Filter::ALL[1]);
         app.menu_item(2);
         assert!(app.playing());

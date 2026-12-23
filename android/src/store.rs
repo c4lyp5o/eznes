@@ -84,11 +84,13 @@ pub struct Settings {
     pub rom: Option<PathBuf>,
     pub filter: Filter,
     pub sound: bool,
+    /// The "How to play" card has been shown once.
+    pub tips_seen: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { rom: None, filter: Filter::Nearest, sound: true }
+        Settings { rom: None, filter: Filter::Nearest, sound: true, tips_seen: false }
     }
 }
 
@@ -101,6 +103,7 @@ impl Settings {
                 "rom" if !v.trim().is_empty() => s.rom = Some(PathBuf::from(v.trim())),
                 "filter" => s.filter = Filter::from_name(v.trim()).unwrap_or(s.filter),
                 "sound" => s.sound = v.trim() != "0",
+                "tips_seen" => s.tips_seen = v.trim() == "1",
                 _ => {}
             }
         }
@@ -109,7 +112,12 @@ impl Settings {
 
     fn to_text(&self) -> String {
         let rom = self.rom.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-        format!("rom={rom}\nfilter={}\nsound={}\n", self.filter.name(), u8::from(self.sound))
+        format!(
+            "rom={rom}\nfilter={}\nsound={}\ntips_seen={}\n",
+            self.filter.name(),
+            u8::from(self.sound),
+            u8::from(self.tips_seen)
+        )
     }
 }
 
@@ -119,7 +127,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip_and_ignore_junk() {
-        let s = Settings { rom: Some("/data/roms/smb3.nes".into()), filter: Filter::Crt, sound: false };
+        let s = Settings { rom: Some("/data/roms/smb3.nes".into()), filter: Filter::Crt, sound: false, tips_seen: true };
         assert_eq!(Settings::parse(&s.to_text()), s);
         assert_eq!(Settings::parse("filter=nonsense\nwhat\n"), Settings::default());
     }

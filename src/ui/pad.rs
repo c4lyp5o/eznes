@@ -85,6 +85,7 @@ pub const KEYS: &[(u8, &str)] = &[
 
 /// Front-end hotkeys, for the Controls screen.
 pub const HOTKEYS: &[&str] = &[
+    "F         Speed: normal, x2, x4, x8",
     "Tab       Fast-forward (hold)",
     "R         Rewind (hold)",
     "F5 / F9   Quick save / load",

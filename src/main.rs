@@ -26,6 +26,8 @@ fn run() -> Result<(), String> {
     // The front end: `--ui`, or no arguments at all in a window build.
     #[cfg(feature = "window")]
     if options.ui || (args.is_empty() && options.rom.is_none()) {
+        #[cfg(windows)]
+        hide_own_console();
         return eznes::ui::app::run(options.rom);
     }
     #[cfg(not(feature = "window"))]
@@ -117,4 +119,22 @@ fn write_wav(path: &Path, samples: &[i16]) -> Result<(), String> {
         out.extend_from_slice(&sample.to_le_bytes());
     }
     std::fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Started by a double-click, Windows gives eznes a console window of its
+/// own behind the game; close it. Started from a terminal, the console is
+/// shared and stays.
+#[cfg(all(windows, feature = "window"))]
+fn hide_own_console() {
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    let mut ids = [0u32; 2];
+    // SAFETY: plain kernel32 calls; the buffer holds `count` entries.
+    unsafe {
+        if GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) == 1 {
+            FreeConsole();
+        }
+    }
 }

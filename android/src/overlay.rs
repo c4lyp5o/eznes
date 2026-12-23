@@ -19,13 +19,20 @@ fn blend(px: &mut Rgb, rgb: Rgb, alpha: u32) {
 
 /// A filled, softly edged disc.
 pub fn disc(fb: &mut Framebuffer, c: Circle, rgb: Rgb, alpha: u32) {
+    capsule(fb, c.x, c.x, c.y, c.r, rgb, alpha);
+}
+
+/// Every point within `r` of the line from (`ax`, `y`) to (`bx`, `y`), in
+/// one pass so no pixel is blended twice.
+fn capsule(fb: &mut Framebuffer, ax: f32, bx: f32, cy: f32, r: f32, rgb: Rgb, alpha: u32) {
     let (w, h) = (fb.width() as i32, fb.height() as i32);
-    let (x0, x1) = (((c.x - c.r).floor() as i32).max(0), ((c.x + c.r).ceil() as i32).min(w - 1));
-    let (y0, y1) = (((c.y - c.r).floor() as i32).max(0), ((c.y + c.r).ceil() as i32).min(h - 1));
+    let (x0, x1) = (((ax - r).floor() as i32).max(0), ((bx + r).ceil() as i32).min(w - 1));
+    let (y0, y1) = (((cy - r).floor() as i32).max(0), ((cy + r).ceil() as i32).min(h - 1));
     let px = fb.pixels_mut();
     for y in y0..=y1 {
         for x in x0..=x1 {
-            let d = ((x as f32 + 0.5 - c.x).hypot(y as f32 + 0.5 - c.y) - c.r).clamp(-1.0, 0.0);
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let d = ((fx - fx.clamp(ax, bx)).hypot(fy - cy) - r).clamp(-1.0, 0.0);
             // d is -1 inside, 0 at the edge: one pixel of anti-aliasing.
             let a = (alpha as f32 * -d) as u32;
             if a > 0 {
@@ -38,11 +45,9 @@ pub fn disc(fb: &mut Framebuffer, c: Circle, rgb: Rgb, alpha: u32) {
 /// A rounded rectangle with a centred label.
 fn pill(fb: &mut Framebuffer, p: Pill, label: &str, lit: bool) {
     let r = p.h as f32 / 2.0;
-    let (fill, alpha) = if lit { (0xff_ff_ff, 150) } else { (0xc8_cc_d8, 70) };
-    // Ends as discs, the middle as a band.
-    disc(fb, Circle { x: p.x as f32 + r, y: p.y as f32 + r, r }, fill, alpha);
-    disc(fb, Circle { x: (p.x + p.w as i32) as f32 - r, y: p.y as f32 + r, r }, fill, alpha);
-    band(fb, p.x + r as i32, p.y, p.w.saturating_sub(2 * r as usize), p.h, fill, alpha);
+    // Lit: the accent blue, solid enough for the white label to read.
+    let (fill, alpha) = if lit { (0x3a_7b_d5, 220) } else { (0xc8_cc_d8, 70) };
+    capsule(fb, p.x as f32 + r, (p.x + p.w as i32) as f32 - r, p.y as f32 + r, r, fill, alpha);
     let scale = if p.h >= 28 { 2 } else { 1 };
     let tw = draw::text_width(label, scale) as i32;
     let th = draw::line_height(scale) as i32;
@@ -96,13 +101,16 @@ fn face(fb: &mut Framebuffer, c: Circle, label: &str, lit: bool) {
 }
 
 /// The touch controls over whatever is already drawn.
-pub fn controls(fb: &mut Framebuffer, l: &Layout, pressed: u8, menu_lit: bool) {
+/// The touch controls; `speed` is the fast-forward speed (1 = normal).
+pub fn controls(fb: &mut Framebuffer, l: &Layout, pressed: u8, speed: u32) {
     dpad(fb, l.dpad, pressed);
     face(fb, l.b, "B", pressed & button::B != 0);
     face(fb, l.a, "A", pressed & button::A != 0);
     pill(fb, l.select, "SELECT", pressed & button::SELECT != 0);
     pill(fb, l.start, "START", pressed & button::START != 0);
-    pill(fb, l.menu, "MENU", menu_lit);
+    pill(fb, l.menu, "MENU", false);
+    let fast = if speed > 1 { format!(">> x{speed}") } else { ">>".to_string() };
+    pill(fb, l.fast, &fast, speed > 1);
 }
 
 /// Copy the scaled picture (`w` x `h`) to the layout's game position.
@@ -148,7 +156,7 @@ mod tests {
             let mut fb = Framebuffer::new(w, h);
             let (pw, ph) = (256 * l.scale, 240 * l.scale);
             picture(&mut fb, &l, &vec![0x12_34_56; pw * ph], pw, ph);
-            controls(&mut fb, &l, 0xff, true);
+            controls(&mut fb, &l, 0xff, 8);
             let (gx, gy) = l.game;
             assert_eq!(fb.pixel(gx as usize + pw / 2, gy as usize + ph / 2), 0x12_34_56);
             assert_ne!(fb.pixel(l.a.x as usize, l.a.y as usize), 0);
