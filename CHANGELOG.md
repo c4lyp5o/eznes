@@ -38,7 +38,9 @@
 - The CPU makes the 6502's dummy reads: indexed addressing that crosses a
   page, and every indexed store and read-modify-write, first reads the
   address before the carry. Registers that react to reads ($2002, $2007,
-  $4015, controllers) see them as on hardware.
+  $4015, controllers) see them as on hardware. Read-modify-write
+  instructions write the old value back before the new one, and MMC1
+  ignores the second of such back-to-back writes, as the real chip does.
 - Reading a write-only PPU register, or the undriven bits of $2002 and
   palette reads, gives the last value written to the PPU (open bus),
   fading after about 600 ms; OAM attribute bytes read back without bits

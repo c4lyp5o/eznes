@@ -133,6 +133,7 @@ Checked against the standard community test ROMs
 | blargg instr_timing | 2 / 2 |
 | blargg instr_misc | 4 / 4 |
 | bisqwit cpu_dummy_reads | 1 / 1 |
+| bisqwit cpu_dummy_writes | 2 / 2 |
 | blargg cpu_interrupts_v2 | 1 / 5 |
 | blargg ppu_vbl_nmi | 6 / 10 |
 | blargg sprite_hit_tests | 11 / 11 |
@@ -145,8 +146,8 @@ Checked against the standard community test ROMs
 | bisqwit test_ppu_read_buffer | 1 / 1 |
 
 The failures are timing within a single CPU instruction (interrupt
-latency, NMI timing to the dot, the double write of read-modify-write
-instructions) and the hardware's sprite-overflow evaluation bug. Games
+latency, NMI timing to the dot) and the hardware's sprite-overflow
+evaluation bug. Games
 rarely depend on these.
 
 ## Tests

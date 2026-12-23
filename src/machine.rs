@@ -50,6 +50,8 @@ pub struct Machine {
     ppu_dots_run: u32,
     /// CPU cycles of the current instruction the APU has already run.
     apu_cycles_run: u32,
+    /// `bus_cycles` at the instruction's last write to $8000+ (0: none).
+    prg_write_at: u32,
     mirroring: Mirroring,
     pub sample_clock: f64,
 }
@@ -76,6 +78,7 @@ impl Machine {
             bus_cycles: 0,
             ppu_dots_run: 0,
             apu_cycles_run: 0,
+            prg_write_at: 0,
             mirroring,
             sample_clock: 0.0,
         };
@@ -178,6 +181,15 @@ impl Machine {
                     let cart = &self.cart;
                     self.apu.sync(&mut |a| cart.read_prg(a));
                 }
+                if addr >= 0x8000 {
+                    // MMC1 ignores a write on the cycle after another (the
+                    // double write of INC and friends).
+                    let back_to_back = self.prg_write_at != 0 && self.bus_cycles == self.prg_write_at + 1;
+                    self.prg_write_at = self.bus_cycles;
+                    if back_to_back && self.cart.mapper == 1 {
+                        return;
+                    }
+                }
                 self.cart.write_prg(addr, value);
                 self.mirroring = self.cart.mirroring;
             }
@@ -264,6 +276,7 @@ impl Machine {
         let dots = (cycles * 3).saturating_sub(self.ppu_dots_run);
         self.ppu_dots_run = 0;
         self.bus_cycles = 0;
+        self.prg_write_at = 0;
         self.ppu.tick(dots, &mut self.cart, self.mirroring, &mut self.frame_indexed);
         if self.ppu.nmi_pending {
             if self.ppu.nmi_delay {
@@ -478,6 +491,25 @@ mod tests {
         bytes[6] = 0;
         bytes[10] = 0;
         Cartridge::from_ines(&bytes).unwrap()
+    }
+
+    #[test]
+    fn mmc1_ignores_the_second_of_back_to_back_writes() {
+        let mut bytes = vec![0; 16 + 0x8000];
+        bytes[0..4].copy_from_slice(b"NES\x1a");
+        bytes[4] = 2;
+        bytes[6] = 0x10; // mapper 1
+        let mut machine = Machine::new(Cartridge::from_ines(&bytes).unwrap());
+        let mut bus = MachineBus { machine: &mut machine };
+        // Control = 0b00010 (vertical), one bit per instruction, each
+        // written twice in a row as INC does. Counting the repeats would
+        // give 0b01100 (one-screen).
+        for bit in [0, 1, 0, 0, 0] {
+            bus.read(0x0000);
+            bus.write(0x8000, bit);
+            bus.write(0x8000, bit);
+        }
+        assert_eq!(machine.mirroring, Mirroring::Vertical);
     }
 
     #[test]

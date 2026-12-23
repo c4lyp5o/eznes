@@ -175,6 +175,14 @@ impl Cpu {
         addr
     }
 
+    /// The read of a read-modify-write, and the unmodified value it writes
+    /// back on the next cycle while it works out the new one.
+    fn rmw_read(bus: &mut impl Bus, addr: u16) -> u8 {
+        let v = bus.read(addr);
+        bus.write(addr, v);
+        v
+    }
+
     fn addr_abx(&mut self, bus: &mut impl Bus) -> (u16, bool) {
         let base = self.addr_abs(bus);
         Self::indexed_read(bus, base, self.x)
@@ -467,7 +475,7 @@ impl Cpu {
                     2
                 } else {
                     let a = self.rmw_addr(opcode, bus);
-                    let v = bus.read(a);
+                    let v = Self::rmw_read(bus, a);
                     self.set_flag(CARRY, v & 0x80 != 0);
                     let r = v << 1;
                     bus.write(a, r);
@@ -483,7 +491,7 @@ impl Cpu {
                     2
                 } else {
                     let a = self.rmw_addr(opcode, bus);
-                    let v = bus.read(a);
+                    let v = Self::rmw_read(bus, a);
                     self.set_flag(CARRY, v & 1 != 0);
                     let r = v >> 1;
                     bus.write(a, r);
@@ -500,7 +508,7 @@ impl Cpu {
                     2
                 } else {
                     let a = self.rmw_addr(opcode, bus);
-                    let v = bus.read(a);
+                    let v = Self::rmw_read(bus, a);
                     let c = self.flag(CARRY) as u8;
                     self.set_flag(CARRY, v & 0x80 != 0);
                     let r = (v << 1) | c;
@@ -518,7 +526,7 @@ impl Cpu {
                     2
                 } else {
                     let a = self.rmw_addr(opcode, bus);
-                    let v = bus.read(a);
+                    let v = Self::rmw_read(bus, a);
                     let c = (self.flag(CARRY) as u8) << 7;
                     self.set_flag(CARRY, v & 1 != 0);
                     let r = (v >> 1) | c;
@@ -529,14 +537,14 @@ impl Cpu {
             }
             Inc => {
                 let a = self.rmw_addr(opcode, bus);
-                let r = bus.read(a).wrapping_add(1);
+                let r = Self::rmw_read(bus, a).wrapping_add(1);
                 bus.write(a, r);
                 self.set_nz(r);
                 CYCLES[opcode as usize]
             }
             Dec => {
                 let a = self.rmw_addr(opcode, bus);
-                let r = bus.read(a).wrapping_sub(1);
+                let r = Self::rmw_read(bus, a).wrapping_sub(1);
                 bus.write(a, r);
                 self.set_nz(r);
                 CYCLES[opcode as usize]
@@ -612,7 +620,7 @@ impl Cpu {
             // memory operation, then the ALU operation on A with the result.
             Slo => {
                 let a = self.combo_addr(opcode, bus);
-                let v = bus.read(a);
+                let v = Self::rmw_read(bus, a);
                 self.set_flag(CARRY, v & 0x80 != 0);
                 let r = v << 1;
                 bus.write(a, r);
@@ -622,7 +630,7 @@ impl Cpu {
             }
             Rla => {
                 let a = self.combo_addr(opcode, bus);
-                let v = bus.read(a);
+                let v = Self::rmw_read(bus, a);
                 let c = self.flag(CARRY) as u8;
                 self.set_flag(CARRY, v & 0x80 != 0);
                 let r = (v << 1) | c;
@@ -633,7 +641,7 @@ impl Cpu {
             }
             Sre => {
                 let a = self.combo_addr(opcode, bus);
-                let v = bus.read(a);
+                let v = Self::rmw_read(bus, a);
                 self.set_flag(CARRY, v & 1 != 0);
                 let r = v >> 1;
                 bus.write(a, r);
@@ -643,7 +651,7 @@ impl Cpu {
             }
             Rra => {
                 let a = self.combo_addr(opcode, bus);
-                let v = bus.read(a);
+                let v = Self::rmw_read(bus, a);
                 let c = (self.flag(CARRY) as u8) << 7;
                 self.set_flag(CARRY, v & 1 != 0);
                 let r = (v >> 1) | c;
@@ -653,14 +661,14 @@ impl Cpu {
             }
             Dcp => {
                 let a = self.combo_addr(opcode, bus);
-                let r = bus.read(a).wrapping_sub(1);
+                let r = Self::rmw_read(bus, a).wrapping_sub(1);
                 bus.write(a, r);
                 self.compare(self.a, r);
                 CYCLES[opcode as usize]
             }
             Isb => {
                 let a = self.combo_addr(opcode, bus);
-                let r = bus.read(a).wrapping_add(1);
+                let r = Self::rmw_read(bus, a).wrapping_add(1);
                 bus.write(a, r);
                 self.sbc(r);
                 CYCLES[opcode as usize]
