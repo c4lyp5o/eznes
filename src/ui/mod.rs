@@ -13,3 +13,5 @@ pub mod widgets;
 
 #[cfg(feature = "window")]
 pub mod app;
+#[cfg(feature = "window")]
+pub mod gamepad;

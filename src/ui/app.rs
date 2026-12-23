@@ -17,7 +17,8 @@ use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, Window, WindowOption
 use super::audio::Sound;
 use super::config::{self, Config};
 use super::draw::{self, color};
-use super::pad;
+use super::gamepad::Gamepads;
+use super::pad::{self, PadButtons};
 use super::widgets::{Browser, Event, Menu, Pick, UiKey};
 use crate::cartridge::Cartridge;
 use crate::fb::Framebuffer;
@@ -88,6 +89,10 @@ struct App {
     scaled: Option<(u64, Filter, usize)>,
     /// The window image when it is bigger than `fb`.
     out: Vec<u32>,
+    pads: Gamepads,
+    /// Gamepad buttons this tick and the one before.
+    pad: PadButtons,
+    pad_before: PadButtons,
     /// The running game's battery file and the RAM last written to it.
     battery: Option<(PathBuf, Vec<u8>)>,
     battery_checked: Instant,
@@ -198,6 +203,9 @@ impl App {
             scaler: Scaler::new(cfg.filter),
             scaled: None,
             out: Vec::new(),
+            pads: Gamepads::new(),
+            pad: PadButtons::default(),
+            pad_before: PadButtons::default(),
             battery: None,
             battery_checked: Instant::now(),
             quit: false,
@@ -454,7 +462,7 @@ impl App {
             return;
         };
         let started = Instant::now();
-        m.set_controller(0, pad_from_keys(&self.win));
+        m.set_controller(0, pad_from_keys(&self.win) | self.pad.nes());
         // Run whole frames so the picture and the audio stay coherent: as
         // many as the cap says are due (at least one when uncapped), within
         // the time budget of this window tick.
@@ -707,6 +715,14 @@ impl App {
             .into_iter()
             .filter_map(ui_key)
             .collect();
+        self.pad_before = self.pad;
+        self.pad = self.pads.poll();
+        let mut pad_keys = self.pad.menu_keys(self.pad_before);
+        if matches!(self.screen, Screen::Launcher) {
+            // B backs out of menus, but must not quit the app.
+            pad_keys.retain(|k| *k != UiKey::Escape);
+        }
+        keys.extend(pad_keys);
         if matches!(self.screen, Screen::Running) {
             keys.clear();
         }
@@ -782,6 +798,7 @@ impl App {
                 }
                 if self.win.is_key_pressed(Key::Escape, KeyRepeat::No)
                     || self.win.is_key_pressed(Key::P, KeyRepeat::No)
+                    || self.pad.menu_combo(self.pad_before)
                 {
                     self.refresh_pause();
                     self.pause.selected = 0;

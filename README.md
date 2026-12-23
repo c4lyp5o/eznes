@@ -11,7 +11,7 @@ dependency on another emulator.
   a CRT look (scanlines, aperture grille).
 - **Front end**: launcher, ROM browser, pause menu, four save-state slots per
   game, quick save/load, fast-forward, screenshots, frame-rate cap, mouse
-  support. Settings persist.
+  and gamepad support, battery saves. Settings persist.
 - **Headless**: run a ROM for N frames and dump a PNG, a WAV and/or a save
   state. Deterministic: the same inputs give the same bytes.
 
@@ -62,6 +62,14 @@ and `--fps` apply). `eznes --help` lists every option.
 | Esc or P | Pause menu |
 
 Menus take arrows, Enter and Esc, or the mouse.
+
+**Gamepads** work without setup: XInput pads (Xbox and compatibles) on
+Windows, and any pad the kernel reports as a gamepad on Linux (Xbox,
+PlayStation, Switch Pro, 8BitDo...). D-pad or left stick move; the bottom
+and left face buttons are NES B, the right and top NES A; Back/Select and
+Start are Select and Start. **Back + Start** opens the pause menu. In menus,
+A or Start chooses and B goes back. Older DirectInput-only pads on Windows
+are not supported.
 
 Settings live in `ui.conf`, with save slots in `states/`, games' own
 battery saves in `saves/` (written within two seconds of a change, and on

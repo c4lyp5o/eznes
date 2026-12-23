@@ -7,6 +7,8 @@
 - Picture filters: Scale2x, xBR, AMD FidelityFX FSR 1 (EASU + RCAS, ported
   to the CPU) and a CRT look. Choose under Picture in the menus or with F2;
   `--filter` for `--window`, `--dump-scale` for upscaled PNG dumps.
+- Gamepads: XInput on Windows, evdev on Linux, no extra libraries. Back +
+  Start opens the pause menu; the pad also drives the menus.
 - Hotkeys: hold Tab to fast-forward, F5/F9 quick save/load, F12
   screenshot, F2 next filter, P pause.
 - Frame-rate cap: 60 (real speed), 120, 240, 30 or off, in the pause menu
