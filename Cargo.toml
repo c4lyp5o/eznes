@@ -1,0 +1,47 @@
+[package]
+name = "eznes"
+version = "0.1.0"
+edition = "2024"
+description = "A Nintendo Entertainment System emulator written from scratch to learn the hardware. Single binary, software renderer."
+license = "MIT"
+publish = false
+
+# Single crate, one binary. Modules per hardware block, no workspace.
+
+[lib]
+name = "eznes"
+path = "src/lib.rs"
+
+[[bin]]
+name = "eznes"
+path = "src/main.rs"
+
+[dependencies]
+png = "0.18"
+
+# The default build is headless and has no GUI dependencies. `--features window`
+# adds a nearest-neighbour minifb presenter.
+[dependencies.minifb]
+version = "0.29"
+optional = true
+
+# Sound on Windows. Linux pipes to the desktop's player (pacat, pw-cat or
+# aplay), so nothing is needed (or built) there.
+[target.'cfg(windows)'.dependencies.cpal]
+version = "0.18"
+optional = true
+default-features = false
+
+[features]
+default = []
+window = ["dep:minifb", "dep:cpal"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 1

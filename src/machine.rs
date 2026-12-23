@@ -1,0 +1,343 @@
+//! The NES machine: CPU bus, RAM mirrors, PPU routing, OAM DMA, controllers.
+//!
+//! This is the only module that connects hardware blocks. The CPU sees a single
+//! 64 KiB address space and the machine translates each region to the right
+//! device.
+
+use crate::apu::Apu;
+use crate::cartridge::Cartridge;
+use crate::cpu::{Bus, Cpu};
+use crate::frame::{Frame, HEIGHT, WIDTH};
+use crate::ppu::{Mirroring, Ppu};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// Controller bits, in the order the NES shifts them out (bit 0 first).
+pub mod button {
+    pub const A: u8 = 0x01;
+    pub const B: u8 = 0x02;
+    pub const SELECT: u8 = 0x04;
+    pub const START: u8 = 0x08;
+    pub const UP: u8 = 0x10;
+    pub const DOWN: u8 = 0x20;
+    pub const LEFT: u8 = 0x40;
+    pub const RIGHT: u8 = 0x80;
+}
+
+pub struct Machine {
+    pub cpu: Cpu,
+    pub ppu: Ppu,
+    pub apu: Apu,
+    pub cart: Rc<RefCell<Cartridge>>,
+    pub ram: [u8; 2048],
+    pub controllers: [u8; 2],
+    pub controller_shift: [u8; 2],
+    pub controller_strobe: bool,
+    pub frame_rgb: Vec<u8>,
+    pub frames_run: u64,
+    dma_page: Option<u8>,
+    dma_offset: u8,
+    dma_wait: bool,
+    mirroring: Mirroring,
+    pub sample_clock: f64,
+}
+
+impl Machine {
+    pub fn new(cart: Cartridge) -> Self {
+        let mirroring = cart.mirroring;
+        let cart = Rc::new(RefCell::new(cart));
+        let mut machine = Self {
+            cpu: Cpu::new(),
+            ppu: Ppu::new(),
+            apu: Apu::new(),
+            cart,
+            ram: [0; 2048],
+            controllers: [0; 2],
+            controller_shift: [0; 2],
+            controller_strobe: false,
+            frame_rgb: vec![0; WIDTH * HEIGHT * 3],
+            frames_run: 0,
+            dma_page: None,
+            dma_offset: 0,
+            dma_wait: false,
+            mirroring,
+            sample_clock: 0.0,
+        };
+        machine.reset();
+        machine
+    }
+
+    pub fn reset(&mut self) {
+        self.ram = [0; 2048];
+        self.ppu.reset();
+        self.apu.reset();
+        {
+            let mut cpu = std::mem::take(&mut self.cpu);
+            let mut bus = MachineBus { machine: self };
+            cpu.reset(&mut bus);
+            self.cpu = cpu;
+        }
+        self.controllers = [0; 2];
+        self.controller_shift = [0; 2];
+        self.controller_strobe = false;
+        self.dma_page = None;
+        self.dma_offset = 0;
+        self.dma_wait = false;
+        self.mirroring = self.cart.borrow().mirroring;
+        self.frame_rgb.fill(0);
+        self.frames_run = 0;
+    }
+
+    fn cpu_read_byte(&mut self, addr: u16) -> u8 {
+        match addr {
+            0x0000..=0x1fff => self.ram[(addr as usize) & 0x07ff],
+            0x2000..=0x3fff => self.ppu_read_register(addr & 7),
+            0x4000..=0x4017 => match addr {
+                0x4015 => self.apu.read_status(),
+                0x4016 => self.read_controller(0),
+                0x4017 => self.read_controller(1),
+                _ => 0,
+            },
+            0x4018..=0x401f => 0,
+            0x4020..=0x5fff => 0,
+            0x6000..=0x7fff => self.cart.borrow().read_prg_ram(addr),
+            0x8000..=0xffff => self.cart.borrow().read_prg(addr),
+        }
+    }
+
+    fn cpu_write_byte(&mut self, addr: u16, value: u8) {
+        match addr {
+            0x0000..=0x1fff => self.ram[(addr as usize) & 0x07ff] = value,
+            0x2000..=0x3fff => self.ppu_write_register(addr & 7, value),
+            0x4000..=0x4013 | 0x4015 | 0x4017 => self.apu.write(addr, value),
+            0x4014 => {
+                self.dma_page = Some(value);
+                self.dma_offset = 0;
+                self.dma_wait = true;
+            }
+            0x4016 => {
+                let strobe = value & 1 != 0;
+                if strobe && !self.controller_strobe {
+                    self.controller_shift = self.controllers;
+                }
+                self.controller_strobe = strobe;
+            }
+            0x4018..=0x401f => {}
+            0x4020..=0xffff => {
+                self.cart.borrow_mut().write_prg(addr, value);
+                self.mirroring = self.cart.borrow().mirroring;
+            }
+        }
+    }
+
+    fn ppu_read_register(&mut self, reg: u16) -> u8 {
+        match reg {
+            2 => self.ppu.read_status(),
+            4 => self.ppu.read_oam(),
+            7 => self.ppu.read_data(&mut self.cart, self.mirroring),
+            _ => 0,
+        }
+    }
+
+    fn ppu_write_register(&mut self, reg: u16, value: u8) {
+        match reg {
+            0 => self.ppu.write_ctrl(value),
+            1 => self.ppu.write_mask(value),
+            3 => self.ppu.write_oam_addr(value),
+            4 => self.ppu.write_oam(value),
+            5 => self.ppu.write_scroll(value),
+            6 => self.ppu.write_addr(value),
+            7 => self.ppu.write_data(value, &mut self.cart, self.mirroring),
+            _ => {}
+        }
+    }
+
+    fn read_controller(&mut self, port: usize) -> u8 {
+        if self.controller_strobe {
+            return self.controllers[port] & 1;
+        }
+        let value = self.controller_shift[port] & 1;
+        self.controller_shift[port] = (self.controller_shift[port] >> 1) | 0x80;
+        value | 0x40
+    }
+
+    pub fn set_controller(&mut self, port: usize, state: u8) {
+        if port < 2 {
+            self.controllers[port] = state;
+            self.controller_shift[port] = state;
+        }
+    }
+
+    fn service_ppu(&mut self, dots: u32) {
+        self.ppu.tick(dots, &mut self.cart, self.mirroring, &mut self.frame_rgb);
+        if self.ppu.nmi_pending {
+            self.ppu.nmi_pending = false;
+            self.cpu.set_nmi();
+        }
+        self.apu.clock(dots as u64 / 3);
+        let irq = self.apu.irq_pending() || self.cart.borrow().irq_pending();
+        self.cpu.set_irq(irq);
+    }
+
+    pub fn step_instruction(&mut self) {
+        if self.dma_wait {
+            self.run_oam_dma();
+        }
+        let cycles = {
+            let mut cpu = std::mem::take(&mut self.cpu);
+            let mut bus = MachineBus { machine: self };
+            let cycles = cpu.step(&mut bus);
+            self.cpu = cpu;
+            cycles
+        } as u32;
+        self.service_ppu(cycles * 3);
+    }
+
+    fn run_oam_dma(&mut self) {
+        let page = self.dma_page.take().unwrap_or(0);
+        self.dma_wait = false;
+        let mut data = [0u8; 256];
+        for (i, slot) in data.iter_mut().enumerate() {
+            *slot = self.cpu_read_byte((page as u16) << 8 | i as u16);
+        }
+        self.ppu.write_oam_dma(&data);
+        // Each byte is one OAM DMA cycle, plus one halt/alignment cycle; the
+        // exact CPU stall ranges from 513 to 514 cycles. Use the common 513.
+        self.service_ppu(513 * 3);
+    }
+
+    /// Run until the PPU has completed at least one frame.
+    pub fn run_frame(&mut self) -> Frame {
+        let start_frame = self.ppu.frame;
+        let mut guard = 0u64;
+        while self.ppu.frame == start_frame && guard < 2_000_000 {
+            self.step_instruction();
+            guard += 1;
+        }
+        self.frames_run += 1;
+        Frame {
+            rgb: self.frame_rgb.clone(),
+            number: self.ppu.frame,
+        }
+    }
+
+    pub fn drain_samples(&mut self) -> Vec<i16> {
+        self.apu.drain_samples()
+    }
+
+    const STATE_MAGIC: &'static [u8; 8] = b"EZNESST2";
+
+    /// Serialize the whole machine for a save slot. The cartridge ROM is not
+    /// included (the slot is tied to a ROM by name); mapper state, PRG/CHR RAM
+    /// and the CPU/PPU/APU/RAM are.
+    pub fn save(&self) -> Vec<u8> {
+        let mut w = crate::state::Writer::new();
+        w.bytes(Self::STATE_MAGIC);
+        w.u64(self.cart.borrow().rom_id);
+        self.cpu.save(&mut w);
+        self.ppu.save(&mut w);
+        self.apu.save(&mut w);
+        w.bytes(&self.ram);
+        w.bytes(&self.controllers);
+        w.bytes(&self.controller_shift);
+        w.bool(self.controller_strobe);
+        w.u64(self.frames_run);
+        w.u8(self.dma_page.unwrap_or(0xff));
+        w.u8(self.dma_offset);
+        w.bool(self.dma_wait);
+        w.u8(self.mirroring as u8);
+        w.u64(self.sample_clock.to_bits());
+        self.cart.borrow().save(&mut w);
+        w.bytes(&self.frame_rgb);
+        w.bytes
+    }
+
+    pub fn load(&mut self, data: &[u8]) -> Result<(), String> {
+        let mut r = crate::state::Reader::new(data);
+        if r.bytes(8)? != Self::STATE_MAGIC {
+            return Err("not an eznes save state for this version (bad magic)".into());
+        }
+        let rom_id = r.u64()?;
+        let ours = self.cart.borrow().rom_id;
+        if rom_id != ours {
+            return Err("state belongs to a different ROM".into());
+        }
+        self.cpu.load(&mut r)?;
+        self.ppu.load(&mut r)?;
+        self.apu.load(&mut r)?;
+        self.ram.copy_from_slice(r.bytes(2048)?);
+        self.controllers.copy_from_slice(r.bytes(2)?);
+        self.controller_shift.copy_from_slice(r.bytes(2)?);
+        self.controller_strobe = r.bool()?;
+        self.frames_run = r.u64()?;
+        let dma_page = r.u8()?;
+        self.dma_page = (dma_page != 0xff).then_some(dma_page);
+        self.dma_offset = r.u8()?;
+        self.dma_wait = r.bool()?;
+        self.mirroring = match r.u8()? {
+            0 => Mirroring::Horizontal,
+            1 => Mirroring::Vertical,
+            2 => Mirroring::OneScreenLow,
+            3 => Mirroring::OneScreenHigh,
+            4 => Mirroring::FourScreen,
+            other => return Err(format!("state: bad mirroring {other}")),
+        };
+        self.sample_clock = f64::from_bits(r.u64()?);
+        self.cart.borrow_mut().load(&mut r)?;
+        self.frame_rgb.copy_from_slice(r.bytes(WIDTH * HEIGHT * 3)?);
+        r.finish()
+    }
+}
+
+/// Borrows the machine mutably without aliasing `machine.cpu`.
+struct MachineBus<'a> {
+    machine: &'a mut Machine,
+}
+
+impl Bus for MachineBus<'_> {
+    fn read(&mut self, addr: u16) -> u8 {
+        self.machine.cpu_read_byte(addr)
+    }
+
+    fn write(&mut self, addr: u16, value: u8) {
+        self.machine.cpu_write_byte(addr, value);
+    }
+
+    fn tick(&mut self, _cycles: u64) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nrom() -> Cartridge {
+        let mut bytes = vec![0; 16 + 0x4000 + 0x2000];
+        bytes[0..4].copy_from_slice(b"NES\x1a");
+        bytes[4] = 1;
+        bytes[5] = 1;
+        bytes[6] = 0;
+        bytes[10] = 0;
+        Cartridge::from_ines(&bytes).unwrap()
+    }
+
+    #[test]
+    fn ram_mirrors_every_two_kilobytes() {
+        let mut machine = Machine::new(nrom());
+        machine.cpu_write_byte(0x0000, 0x42);
+        assert_eq!(machine.cpu_read_byte(0x0800), 0x42);
+        assert_eq!(machine.cpu_read_byte(0x1000), 0x42);
+        assert_eq!(machine.cpu_read_byte(0x1800), 0x42);
+    }
+
+    #[test]
+    fn controller_strobe_latches_and_shifts_buttons() {
+        let mut machine = Machine::new(nrom());
+        machine.set_controller(0, 0b0000_0101);
+        machine.cpu_write_byte(0x4016, 1);
+        machine.cpu_write_byte(0x4016, 0);
+        assert_eq!(machine.cpu_read_byte(0x4016) & 1, 1);
+        assert_eq!(machine.cpu_read_byte(0x4016) & 1, 0);
+        assert_eq!(machine.cpu_read_byte(0x4016) & 1, 1);
+        assert_eq!(machine.cpu_read_byte(0x4016) & 1, 0);
+    }
+}

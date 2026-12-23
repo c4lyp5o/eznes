@@ -1,0 +1,825 @@
+//! NMOS 6502 (the NES 2A03's CPU core, with decimal mode disabled).
+//!
+//! The CPU is bus-agnostic: [`Bus`] supplies memory and accepts cycle counts.
+//! Keeping that boundary small makes the instruction tests independent of PPU
+//! and mapper timing.
+
+pub trait Bus {
+    fn read(&mut self, addr: u16) -> u8;
+    fn write(&mut self, addr: u16, value: u8);
+    fn tick(&mut self, cycles: u64);
+}
+
+#[derive(Clone, Debug)]
+pub struct Cpu {
+    pub a: u8,
+    pub x: u8,
+    pub y: u8,
+    pub sp: u8,
+    pub p: u8,
+    pub pc: u16,
+    nmi_pending: bool,
+    irq_line: bool,
+    pub last_cycles: u8,
+}
+
+const CARRY: u8 = 0x01;
+const ZERO: u8 = 0x02;
+const INTERRUPT_DISABLE: u8 = 0x04;
+const DECIMAL: u8 = 0x08;
+const BREAK: u8 = 0x10;
+const UNUSED: u8 = 0x20;
+const OVERFLOW: u8 = 0x40;
+const NEGATIVE: u8 = 0x80;
+
+impl Cpu {
+    pub fn new() -> Self {
+        Self {
+            a: 0,
+            x: 0,
+            y: 0,
+            sp: 0xfd,
+            p: UNUSED | INTERRUPT_DISABLE,
+            pc: 0,
+            nmi_pending: false,
+            irq_line: false,
+            last_cycles: 0,
+        }
+    }
+
+    pub fn reset(&mut self, bus: &mut impl Bus) {
+        self.a = 0;
+        self.x = 0;
+        self.y = 0;
+        self.sp = 0xfd;
+        self.p = UNUSED | INTERRUPT_DISABLE;
+        self.nmi_pending = false;
+        self.irq_line = false;
+        self.pc = self.read16(bus, 0xfffc);
+        self.last_cycles = 7;
+    }
+
+    pub fn set_nmi(&mut self) {
+        self.nmi_pending = true;
+    }
+
+    pub fn set_irq(&mut self, line: bool) {
+        self.irq_line = line;
+    }
+
+    pub fn flag(&self, bit: u8) -> bool {
+        self.p & bit != 0
+    }
+
+    fn set_flag(&mut self, bit: u8, value: bool) {
+        if value {
+            self.p |= bit;
+        } else {
+            self.p &= !bit;
+        }
+    }
+
+    fn set_nz(&mut self, value: u8) {
+        self.set_flag(ZERO, value == 0);
+        self.set_flag(NEGATIVE, value & 0x80 != 0);
+    }
+
+    fn read16(&mut self, bus: &mut impl Bus, addr: u16) -> u16 {
+        let lo = bus.read(addr) as u16;
+        let hi = bus.read(addr.wrapping_add(1)) as u16;
+        lo | (hi << 8)
+    }
+
+    fn read16_zero_page(&mut self, bus: &mut impl Bus, addr: u8) -> u16 {
+        let lo = bus.read(addr as u16) as u16;
+        let hi = bus.read(addr.wrapping_add(1) as u16) as u16;
+        lo | (hi << 8)
+    }
+
+    fn push(&mut self, bus: &mut impl Bus, value: u8) {
+        bus.write(0x0100 | self.sp as u16, value);
+        self.sp = self.sp.wrapping_sub(1);
+    }
+
+    fn pop(&mut self, bus: &mut impl Bus) -> u8 {
+        self.sp = self.sp.wrapping_add(1);
+        bus.read(0x0100 | self.sp as u16)
+    }
+
+    fn addr_zp(&mut self, bus: &mut impl Bus) -> u16 {
+        let a = bus.read(self.pc) as u16;
+        self.pc = self.pc.wrapping_add(1);
+        a
+    }
+
+    fn addr_zpx(&mut self, bus: &mut impl Bus) -> u16 {
+        (self.addr_zp(bus) + self.x as u16) & 0xff
+    }
+
+    fn addr_zpy(&mut self, bus: &mut impl Bus) -> u16 {
+        (self.addr_zp(bus) + self.y as u16) & 0xff
+    }
+
+    fn addr_abs(&mut self, bus: &mut impl Bus) -> u16 {
+        let lo = bus.read(self.pc) as u16;
+        let hi = bus.read(self.pc.wrapping_add(1)) as u16;
+        self.pc = self.pc.wrapping_add(2);
+        lo | (hi << 8)
+    }
+
+    fn addr_abx(&mut self, bus: &mut impl Bus) -> (u16, bool) {
+        let base = self.addr_abs(bus);
+        let addr = base.wrapping_add(self.x as u16);
+        (addr, (base & 0xff00) != (addr & 0xff00))
+    }
+
+    fn addr_aby(&mut self, bus: &mut impl Bus) -> (u16, bool) {
+        let base = self.addr_abs(bus);
+        let addr = base.wrapping_add(self.y as u16);
+        (addr, (base & 0xff00) != (addr & 0xff00))
+    }
+
+    fn addr_indx(&mut self, bus: &mut impl Bus) -> u16 {
+        let zp = self.addr_zp(bus).wrapping_add(self.x as u16) & 0xff;
+        self.read16_zero_page(bus, zp as u8)
+    }
+
+    fn addr_indy(&mut self, bus: &mut impl Bus) -> (u16, bool) {
+        let zp = self.addr_zp(bus) as u8;
+        let base = self.read16_zero_page(bus, zp);
+        let addr = base.wrapping_add(self.y as u16);
+        (addr, (base & 0xff00) != (addr & 0xff00))
+    }
+
+    fn branch(&mut self, _bus: &mut impl Bus, offset: i8, condition: bool) -> u8 {
+        let old_pc = self.pc;
+        let target = old_pc.wrapping_add(offset as u16);
+        if condition {
+            self.pc = target;
+            if (old_pc & 0xff00) != (target & 0xff00) { 2 } else { 1 }
+        } else {
+            0
+        }
+    }
+
+    fn adc(&mut self, value: u8) {
+        let carry = self.flag(CARRY) as u16;
+        let sum = self.a as u16 + value as u16 + carry;
+        let result = sum as u8;
+        self.set_flag(CARRY, sum > 0xff);
+        self.set_flag(OVERFLOW, (!(self.a ^ value) & (self.a ^ result) & 0x80) != 0);
+        self.a = result;
+        self.set_nz(result);
+    }
+
+    fn sbc(&mut self, value: u8) {
+        self.adc(!value);
+    }
+
+    fn compare(&mut self, register: u8, value: u8) {
+        let result = register.wrapping_sub(value);
+        self.set_flag(CARRY, register >= value);
+        self.set_nz(result);
+    }
+
+    /// Execute one instruction and return the number of CPU cycles consumed.
+    pub fn step(&mut self, bus: &mut impl Bus) -> u8 {
+        // Interrupts are taken between instructions. NMI has priority over IRQ.
+        if self.nmi_pending {
+            self.nmi_pending = false;
+            self.push(bus, (self.pc >> 8) as u8);
+            self.push(bus, self.pc as u8);
+            self.push(bus, (self.p & !BREAK) | UNUSED);
+            self.set_flag(INTERRUPT_DISABLE, true);
+            self.pc = self.read16(bus, 0xfffa);
+            self.last_cycles = 7;
+            bus.tick(7);
+            return 7;
+        }
+        if self.irq_line && !self.flag(INTERRUPT_DISABLE) {
+            self.push(bus, (self.pc >> 8) as u8);
+            self.push(bus, self.pc as u8);
+            self.push(bus, (self.p & !BREAK) | UNUSED);
+            self.set_flag(INTERRUPT_DISABLE, true);
+            self.pc = self.read16(bus, 0xfffe);
+            self.last_cycles = 7;
+            bus.tick(7);
+            return 7;
+        }
+
+        let opcode = bus.read(self.pc);
+        self.pc = self.pc.wrapping_add(1);
+        let cycles = self.execute(opcode, bus);
+        self.last_cycles = cycles;
+        bus.tick(cycles as u64);
+        cycles
+    }
+
+    fn execute(&mut self, opcode: u8, bus: &mut impl Bus) -> u8 {
+        use Opcode::*;
+        let op = Opcode::decode(opcode);
+        match op {
+            Brk => {
+                self.pc = self.pc.wrapping_add(1);
+                self.push(bus, (self.pc >> 8) as u8);
+                self.push(bus, self.pc as u8);
+                self.push(bus, self.p | BREAK | UNUSED);
+                self.set_flag(INTERRUPT_DISABLE, true);
+                self.pc = self.read16(bus, 0xfffe); // BRK/IRQ vector, not reset
+                7
+            }
+            Nop => 2,
+            NopDash => { self.pc = self.pc.wrapping_add(1); 2 }
+            NopAbs => {
+                self.pc = self.pc.wrapping_add(2);
+                4
+            }
+            NopAbsX => {
+                self.pc = self.pc.wrapping_add(2);
+                4
+            }
+            NopZp => {
+                self.pc = self.pc.wrapping_add(1);
+                3
+            }
+            NopZpX => {
+                self.pc = self.pc.wrapping_add(1);
+                4
+            }
+            Lda => {
+                let (v, extra) = match opcode {
+                    0xa9 => { let v = bus.read(self.pc); self.pc = self.pc.wrapping_add(1); (v, 0) },
+                    0xa5 => { let a = self.addr_zp(bus); (bus.read(a), 0) },
+                    0xb5 => { let a = self.addr_zpx(bus); (bus.read(a), 0) },
+                    0xad => { let a = self.addr_abs(bus); (bus.read(a), 0) },
+                    0xbd => { let (a, c) = self.addr_abx(bus); (bus.read(a), c as u8) }
+                    0xb9 => { let (a, c) = self.addr_aby(bus); (bus.read(a), c as u8) }
+                    0xa1 => { let a = self.addr_indx(bus); (bus.read(a), 0) },
+                    0xb1 => { let (a, c) = self.addr_indy(bus); (bus.read(a), c as u8) }
+                    _ => unreachable!(),
+                };
+                self.a = v;
+                self.set_nz(v);
+                2 + extra
+            }
+            Ldx => {
+                let (v, extra) = match opcode {
+                    0xa2 => { let v = bus.read(self.pc); self.pc = self.pc.wrapping_add(1); (v, 0) },
+                    0xa6 => { let a = self.addr_zp(bus); (bus.read(a), 0) },
+                    0xb6 => { let a = self.addr_zpy(bus); (bus.read(a), 0) },
+                    0xae => { let a = self.addr_abs(bus); (bus.read(a), 0) },
+                    0xbe => { let (a, c) = self.addr_aby(bus); (bus.read(a), c as u8) }
+                    _ => unreachable!(),
+                };
+                self.x = v;
+                self.set_nz(v);
+                2 + extra
+            }
+            Ldy => {
+                let (v, extra) = match opcode {
+                    0xa0 => { let v = bus.read(self.pc); self.pc = self.pc.wrapping_add(1); (v, 0) },
+                    0xa4 => { let a = self.addr_zp(bus); (bus.read(a), 0) },
+                    0xb4 => { let a = self.addr_zpx(bus); (bus.read(a), 0) },
+                    0xac => { let a = self.addr_abs(bus); (bus.read(a), 0) },
+                    0xbc => { let (a, c) = self.addr_abx(bus); (bus.read(a), c as u8) }
+                    _ => unreachable!(),
+                };
+                self.y = v;
+                self.set_nz(v);
+                2 + extra
+            }
+            Sta => {
+                match opcode {
+                    0x85 => { let a = self.addr_zp(bus); bus.write(a, self.a); }
+                    0x95 => { let a = self.addr_zpx(bus); bus.write(a, self.a); }
+                    0x8d => { let a = self.addr_abs(bus); bus.write(a, self.a); }
+                    0x9d => { let a = self.addr_abs(bus).wrapping_add(self.x as u16); bus.write(a, self.a); }
+                    0x99 => { let a = self.addr_abs(bus).wrapping_add(self.y as u16); bus.write(a, self.a); }
+                    0x81 => { let a = self.addr_indx(bus); bus.write(a, self.a); }
+                    0x91 => { let a = self.addr_indy(bus).0; bus.write(a, self.a); }
+                    _ => unreachable!(),
+                }
+                // Stores take a fixed cycle count; indexed stores add a cycle.
+                3 + matches!(opcode, 0x9d | 0x99 | 0x91) as u8
+            }
+            Stx => {
+                match opcode {
+                    0x86 => { let a = self.addr_zp(bus); bus.write(a, self.x); }
+                    0x96 => { let a = self.addr_zpy(bus); bus.write(a, self.x); }
+                    0x8e => { let a = self.addr_abs(bus); bus.write(a, self.x); }
+                    _ => unreachable!(),
+                }
+                3
+            }
+            Sty => {
+                match opcode {
+                    0x84 => { let a = self.addr_zp(bus); bus.write(a, self.y); }
+                    0x94 => { let a = self.addr_zpx(bus); bus.write(a, self.y); }
+                    0x8c => { let a = self.addr_abs(bus); bus.write(a, self.y); }
+                    _ => unreachable!(),
+                }
+                3
+            }
+            Adc => {
+                let (v, extra) = match opcode {
+                    0x69 => { let v = bus.read(self.pc); self.pc = self.pc.wrapping_add(1); (v, 0) },
+                    0x65 => { let a = self.addr_zp(bus); (bus.read(a), 0) },
+                    0x75 => { let a = self.addr_zpx(bus); (bus.read(a), 0) },
+                    0x6d => { let a = self.addr_abs(bus); (bus.read(a), 0) },
+                    0x7d => { let (a, c) = self.addr_abx(bus); (bus.read(a), c as u8) }
+                    0x79 => { let (a, c) = self.addr_aby(bus); (bus.read(a), c as u8) }
+                    0x61 => { let a = self.addr_indx(bus); (bus.read(a), 0) },
+                    0x71 => { let (a, c) = self.addr_indy(bus); (bus.read(a), c as u8) }
+                    _ => unreachable!(),
+                };
+                self.adc(v);
+                2 + extra
+            }
+            Sbc => {
+                let (v, extra) = match opcode {
+                    0xe9 | 0xeb => { let v = bus.read(self.pc); self.pc = self.pc.wrapping_add(1); (v, 0) },
+                    0xe5 => { let a = self.addr_zp(bus); (bus.read(a), 0) },
+                    0xf5 => { let a = self.addr_zpx(bus); (bus.read(a), 0) },
+                    0xed => { let a = self.addr_abs(bus); (bus.read(a), 0) },
+                    0xfd => { let (a, c) = self.addr_abx(bus); (bus.read(a), c as u8) }
+                    0xf9 => { let (a, c) = self.addr_aby(bus); (bus.read(a), c as u8) }
+                    0xe1 => { let a = self.addr_indx(bus); (bus.read(a), 0) },
+                    0xf1 => { let (a, c) = self.addr_indy(bus); (bus.read(a), c as u8) }
+                    _ => unreachable!(),
+                };
+                self.sbc(v);
+                2 + extra
+            }
+            And => {
+                let (v, extra) = self.read_group(opcode, bus);
+                self.a &= v;
+                self.set_nz(self.a);
+                2 + extra
+            }
+            Ora => {
+                let (v, extra) = self.read_group(opcode, bus);
+                self.a |= v;
+                self.set_nz(self.a);
+                2 + extra
+            }
+            Eor => {
+                let (v, extra) = self.read_group(opcode, bus);
+                self.a ^= v;
+                self.set_nz(self.a);
+                2 + extra
+            }
+            Cmp => {
+                let (v, extra) = self.read_group(opcode, bus);
+                self.compare(self.a, v);
+                2 + extra
+            }
+            Cpx => {
+                let (v, extra) = match opcode {
+                    0xe0 => { let v = bus.read(self.pc); self.pc = self.pc.wrapping_add(1); (v, 0) },
+                    0xe4 => { let a = self.addr_zp(bus); (bus.read(a), 0) },
+                    0xec => { let a = self.addr_abs(bus); (bus.read(a), 0) },
+                    _ => unreachable!(),
+                };
+                self.compare(self.x, v);
+                2 + extra
+            }
+            Cpy => {
+                let (v, extra) = match opcode {
+                    0xc0 => { let v = bus.read(self.pc); self.pc = self.pc.wrapping_add(1); (v, 0) },
+                    0xc4 => { let a = self.addr_zp(bus); (bus.read(a), 0) },
+                    0xcc => { let a = self.addr_abs(bus); (bus.read(a), 0) },
+                    _ => unreachable!(),
+                };
+                self.compare(self.y, v);
+                2 + extra
+            }
+            Bit => {
+                let (v, base) = match opcode {
+                    0x24 => { let a = self.addr_zp(bus); (bus.read(a), 3) },
+                    0x2c => { let a = self.addr_abs(bus); (bus.read(a), 4) },
+                    _ => unreachable!(),
+                };
+                self.set_flag(ZERO, self.a & v == 0);
+                self.set_flag(NEGATIVE, v & 0x80 != 0);
+                self.set_flag(OVERFLOW, v & 0x40 != 0);
+                base
+            }
+            Asl => {
+                if opcode == 0x0a {
+                    self.set_flag(CARRY, self.a & 0x80 != 0);
+                    self.a <<= 1;
+                    self.set_nz(self.a);
+                    2
+                } else {
+                    let a = self.rmw_addr(opcode, bus);
+                    let v = bus.read(a);
+                    self.set_flag(CARRY, v & 0x80 != 0);
+                    let r = v << 1;
+                    bus.write(a, r);
+                    self.set_nz(r);
+                    if matches!(opcode, 0x06 | 0x16) { 5 } else { 6 }
+                }
+            }
+            Lsr => {
+                if opcode == 0x4a {
+                    self.set_flag(CARRY, self.a & 1 != 0);
+                    self.a >>= 1;
+                    self.set_nz(self.a);
+                    2
+                } else {
+                    let a = self.rmw_addr(opcode, bus);
+                    let v = bus.read(a);
+                    self.set_flag(CARRY, v & 1 != 0);
+                    let r = v >> 1;
+                    bus.write(a, r);
+                    self.set_nz(r);
+                    if matches!(opcode, 0x46 | 0x56) { 5 } else { 6 }
+                }
+            }
+            Rol => {
+                if opcode == 0x2a {
+                    let c = self.flag(CARRY) as u8;
+                    self.set_flag(CARRY, self.a & 0x80 != 0);
+                    self.a = (self.a << 1) | c;
+                    self.set_nz(self.a);
+                    2
+                } else {
+                    let a = self.rmw_addr(opcode, bus);
+                    let v = bus.read(a);
+                    let c = self.flag(CARRY) as u8;
+                    self.set_flag(CARRY, v & 0x80 != 0);
+                    let r = (v << 1) | c;
+                    bus.write(a, r);
+                    self.set_nz(r);
+                    if matches!(opcode, 0x26 | 0x36) { 5 } else { 6 }
+                }
+            }
+            Ror => {
+                if opcode == 0x6a {
+                    let c = (self.flag(CARRY) as u8) << 7;
+                    self.set_flag(CARRY, self.a & 1 != 0);
+                    self.a = (self.a >> 1) | c;
+                    self.set_nz(self.a);
+                    2
+                } else {
+                    let a = self.rmw_addr(opcode, bus);
+                    let v = bus.read(a);
+                    let c = (self.flag(CARRY) as u8) << 7;
+                    self.set_flag(CARRY, v & 1 != 0);
+                    let r = (v >> 1) | c;
+                    bus.write(a, r);
+                    self.set_nz(r);
+                    if matches!(opcode, 0x66 | 0x76) { 5 } else { 6 }
+                }
+            }
+            Inc => {
+                let a = self.rmw_addr(opcode, bus);
+                let r = bus.read(a).wrapping_add(1);
+                bus.write(a, r);
+                self.set_nz(r);
+                if matches!(opcode, 0xe6 | 0xf6) { 5 } else { 6 }
+            }
+            Dec => {
+                let a = self.rmw_addr(opcode, bus);
+                let r = bus.read(a).wrapping_sub(1);
+                bus.write(a, r);
+                self.set_nz(r);
+                if matches!(opcode, 0xc6 | 0xd6) { 5 } else { 6 }
+            }
+            Inx => { self.x = self.x.wrapping_add(1); self.set_nz(self.x); 2 }
+            Iny => { self.y = self.y.wrapping_add(1); self.set_nz(self.y); 2 }
+            Dex => { self.x = self.x.wrapping_sub(1); self.set_nz(self.x); 2 }
+            Dey => { self.y = self.y.wrapping_sub(1); self.set_nz(self.y); 2 }
+            Tax => { self.x = self.a; self.set_nz(self.x); 2 }
+            Tay => { self.y = self.a; self.set_nz(self.y); 2 }
+            Txa => { self.a = self.x; self.set_nz(self.a); 2 }
+            Tya => { self.a = self.y; self.set_nz(self.a); 2 }
+            Tsx => { self.x = self.sp; self.set_nz(self.x); 2 }
+            Txs => { self.sp = self.x; 2 }
+            Pha => { self.push(bus, self.a); 3 }
+            Php => { self.push(bus, self.p | BREAK | UNUSED); 3 }
+            Pla => { self.a = self.pop(bus); self.set_nz(self.a); 4 }
+            Plp => {
+                self.p = (self.pop(bus) & !BREAK) | UNUSED;
+                4
+            }
+            Jmp => {
+                let target = self.addr_abs(bus);
+                self.pc = target;
+                3
+            }
+            JmpInd => {
+                let ptr = self.addr_abs(bus);
+                let lo = bus.read(ptr) as u16;
+                // NMOS bug: the high byte is read from the same page.
+                let hi = bus.read((ptr & 0xff00) | (ptr.wrapping_add(1) & 0x00ff)) as u16;
+                self.pc = lo | (hi << 8);
+                5
+            }
+            Jsr => {
+                let target = self.addr_abs(bus);
+                let ret = self.pc.wrapping_sub(1);
+                self.push(bus, (ret >> 8) as u8);
+                self.push(bus, ret as u8);
+                self.pc = target;
+                6
+            }
+            Rts => {
+                let lo = self.pop(bus) as u16;
+                let hi = self.pop(bus) as u16;
+                self.pc = (lo | (hi << 8)).wrapping_add(1);
+                6
+            }
+            Rti => {
+                self.p = (self.pop(bus) & !BREAK) | UNUSED;
+                let lo = self.pop(bus) as u16;
+                let hi = self.pop(bus) as u16;
+                self.pc = lo | (hi << 8);
+                6
+            }
+            Bpl => { let o = bus.read(self.pc) as i8; self.pc = self.pc.wrapping_add(1); 2 + self.branch(bus, o, !self.flag(NEGATIVE)) }
+            Bmi => { let o = bus.read(self.pc) as i8; self.pc = self.pc.wrapping_add(1); 2 + self.branch(bus, o, self.flag(NEGATIVE)) }
+            Bvc => { let o = bus.read(self.pc) as i8; self.pc = self.pc.wrapping_add(1); 2 + self.branch(bus, o, !self.flag(OVERFLOW)) }
+            Bvs => { let o = bus.read(self.pc) as i8; self.pc = self.pc.wrapping_add(1); 2 + self.branch(bus, o, self.flag(OVERFLOW)) }
+            Bcc => { let o = bus.read(self.pc) as i8; self.pc = self.pc.wrapping_add(1); 2 + self.branch(bus, o, !self.flag(CARRY)) }
+            Bcs => { let o = bus.read(self.pc) as i8; self.pc = self.pc.wrapping_add(1); 2 + self.branch(bus, o, self.flag(CARRY)) }
+            Bne => { let o = bus.read(self.pc) as i8; self.pc = self.pc.wrapping_add(1); 2 + self.branch(bus, o, !self.flag(ZERO)) }
+            Beq => { let o = bus.read(self.pc) as i8; self.pc = self.pc.wrapping_add(1); 2 + self.branch(bus, o, self.flag(ZERO)) }
+            Clc => { self.set_flag(CARRY, false); 2 }
+            Sec => { self.set_flag(CARRY, true); 2 }
+            Cli => { self.set_flag(INTERRUPT_DISABLE, false); 2 }
+            Sei => { self.set_flag(INTERRUPT_DISABLE, true); 2 }
+            Clv => { self.set_flag(OVERFLOW, false); 2 }
+            Cld => { self.set_flag(DECIMAL, false); 2 }
+            Sed => { self.set_flag(DECIMAL, true); 2 }
+        }
+    }
+
+    /// The read-operand group (LDA/AND/ORA/EOR/CMP/SBC share addressing).
+    fn read_group(&mut self, opcode: u8, bus: &mut impl Bus) -> (u8, u8) {
+        match opcode & 0x1f {
+            0x09 => {
+                let v = bus.read(self.pc);
+                self.pc = self.pc.wrapping_add(1);
+                (v, 0)
+            }
+            0x05 => { let a = self.addr_zp(bus); (bus.read(a), 0) },
+            0x15 => { let a = self.addr_zpx(bus); (bus.read(a), 0) },
+            0x0d => { let a = self.addr_abs(bus); (bus.read(a), 0) },
+            0x1d => {
+                let (a, c) = self.addr_abx(bus);
+                (bus.read(a), c as u8)
+            }
+            0x19 => {
+                let (a, c) = self.addr_aby(bus);
+                (bus.read(a), c as u8)
+            }
+            0x01 => { let a = self.addr_indx(bus); (bus.read(a), 0) },
+            0x11 => {
+                let (a, c) = self.addr_indy(bus);
+                (bus.read(a), c as u8)
+            }
+            _ => unreachable!("not a read-group opcode: {opcode:#04x}"),
+        }
+    }
+
+    fn rmw_addr(&mut self, opcode: u8, bus: &mut impl Bus) -> u16 {
+        match opcode & 0x1f {
+            0x06 => self.addr_zp(bus),
+            0x16 => self.addr_zpx(bus),
+            0x0e => self.addr_abs(bus),
+            0x1e => self.addr_abs(bus).wrapping_add(self.x as u16),
+            _ => unreachable!("not a RMW opcode: {opcode:#04x}"),
+        }
+    }
+}
+
+impl Default for Cpu {
+    fn default() -> Self { Self::new() }
+}
+
+impl Cpu {
+    pub fn save(&self, w: &mut crate::state::Writer) {
+        w.u8(self.a);
+        w.u8(self.x);
+        w.u8(self.y);
+        w.u8(self.sp);
+        w.u8(self.p);
+        w.u16(self.pc);
+        w.bool(self.nmi_pending);
+        w.bool(self.irq_line);
+        w.u8(self.last_cycles);
+    }
+
+    pub fn load(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
+        self.a = r.u8()?;
+        self.x = r.u8()?;
+        self.y = r.u8()?;
+        self.sp = r.u8()?;
+        self.p = r.u8()?;
+        self.pc = r.u16()?;
+        self.nmi_pending = r.bool()?;
+        self.irq_line = r.bool()?;
+        self.last_cycles = r.u8()?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opcode {
+    Brk, Nop, NopDash, NopAbs, NopAbsX, NopZp, NopZpX,
+    Lda, Ldx, Ldy, Sta, Stx, Sty,
+    Adc, Sbc, And, Ora, Eor, Cmp, Cpx, Cpy, Bit,
+    Asl, Lsr, Rol, Ror, Inc, Dec, Inx, Iny, Dex, Dey,
+    Tax, Tay, Txa, Tya, Tsx, Txs, Pha, Php, Pla, Plp,
+    Jmp, JmpInd, Jsr, Rts, Rti,
+    Bpl, Bmi, Bvc, Bvs, Bcc, Bcs, Bne, Beq,
+    Clc, Sec, Cli, Sei, Clv, Cld, Sed,
+}
+
+impl Opcode {
+    fn decode(opcode: u8) -> Self {
+        use Opcode::*;
+        match opcode {
+            0x00 => Brk,
+            0xea => Nop,
+            0x1a | 0x3a | 0x5a | 0x7a | 0xda | 0xfa => Nop,
+            0x80 | 0x82 | 0x89 | 0xc2 | 0xe2 => NopDash,
+            0x0c => NopAbs,
+            0x1c | 0x3c | 0x5c | 0x7c | 0xdc | 0xfc => NopAbsX,
+            0x04 | 0x44 | 0x64 => NopZp,
+            0x14 | 0x34 | 0x54 | 0x74 | 0xd4 | 0xf4 => NopZpX,
+            0xa9 | 0xa5 | 0xb5 | 0xad | 0xbd | 0xb9 | 0xa1 | 0xb1 => Lda,
+            0xa2 | 0xa6 | 0xb6 | 0xae | 0xbe => Ldx,
+            0xa0 | 0xa4 | 0xb4 | 0xac | 0xbc => Ldy,
+            0x85 | 0x95 | 0x8d | 0x9d | 0x99 | 0x81 | 0x91 => Sta,
+            0x86 | 0x96 | 0x8e => Stx,
+            0x84 | 0x94 | 0x8c => Sty,
+            0x69 | 0x65 | 0x75 | 0x6d | 0x7d | 0x79 | 0x61 | 0x71 => Adc,
+            0xe9 | 0xeb | 0xe5 | 0xf5 | 0xed | 0xfd | 0xf9 | 0xe1 | 0xf1 => Sbc,
+            0x29 | 0x25 | 0x35 | 0x2d | 0x3d | 0x39 | 0x21 | 0x31 => And,
+            0x09 | 0x05 | 0x15 | 0x0d | 0x1d | 0x19 | 0x01 | 0x11 => Ora,
+            0x49 | 0x45 | 0x55 | 0x4d | 0x5d | 0x59 | 0x41 | 0x51 => Eor,
+            0xc9 | 0xc5 | 0xd5 | 0xcd | 0xdd | 0xd9 | 0xc1 | 0xd1 => Cmp,
+            0xe0 | 0xe4 | 0xec => Cpx,
+            0xc0 | 0xc4 | 0xcc => Cpy,
+            0x24 | 0x2c => Bit,
+            0x0a | 0x06 | 0x16 | 0x0e | 0x1e => Asl,
+            0x4a | 0x46 | 0x56 | 0x4e | 0x5e => Lsr,
+            0x2a | 0x26 | 0x36 | 0x2e | 0x3e => Rol,
+            0x6a | 0x66 | 0x76 | 0x6e | 0x7e => Ror,
+            0xe6 | 0xf6 | 0xee | 0xfe => Inc,
+            0xc6 | 0xd6 | 0xce | 0xde => Dec,
+            0xe8 => Inx,
+            0xc8 => Iny,
+            0xca => Dex,
+            0x88 => Dey,
+            0xaa => Tax,
+            0xa8 => Tay,
+            0x8a => Txa,
+            0x98 => Tya,
+            0xba => Tsx,
+            0x9a => Txs,
+            0x48 => Pha,
+            0x08 => Php,
+            0x68 => Pla,
+            0x28 => Plp,
+            0x4c => Jmp,
+            0x6c => JmpInd,
+            0x20 => Jsr,
+            0x60 => Rts,
+            0x40 => Rti,
+            0x10 => Bpl,
+            0x30 => Bmi,
+            0x50 => Bvc,
+            0x70 => Bvs,
+            0x90 => Bcc,
+            0xb0 => Bcs,
+            0xd0 => Bne,
+            0xf0 => Beq,
+            0x18 => Clc,
+            0x38 => Sec,
+            0x58 => Cli,
+            0x78 => Sei,
+            0xb8 => Clv,
+            0xd8 => Cld,
+            0xf8 => Sed,
+            _ => panic!("unimplemented 6502 opcode {opcode:#04x}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestBus {
+        mem: [u8; 0x10000],
+        cycles: u64,
+    }
+
+    impl TestBus {
+        fn new() -> Self {
+            Self { mem: [0; 0x10000], cycles: 0 }
+        }
+    }
+
+    impl Bus for TestBus {
+        fn read(&mut self, addr: u16) -> u8 { self.mem[addr as usize] }
+        fn write(&mut self, addr: u16, value: u8) { self.mem[addr as usize] = value; }
+        fn tick(&mut self, cycles: u64) { self.cycles += cycles; }
+    }
+
+    fn run(program: &[u8], bus: &mut TestBus) -> Cpu {
+        bus.mem[0x8000..0x8000 + program.len()].copy_from_slice(program);
+        bus.mem[0xfffc] = 0x00;
+        bus.mem[0xfffd] = 0x80;
+        let mut cpu = Cpu::new();
+        cpu.reset(bus);
+        cpu
+    }
+
+    #[test]
+    fn reset_reads_vector_and_sets_registers() {
+        let mut bus = TestBus::new();
+        let cpu = run(&[0xea], &mut bus);
+        assert_eq!(cpu.pc, 0x8000);
+        assert_eq!(cpu.sp, 0xfd);
+        assert_eq!(cpu.p & UNUSED, UNUSED);
+    }
+
+    #[test]
+    fn adc_overflow_and_carry() {
+        let mut bus = TestBus::new();
+        let mut cpu = run(&[0x69, 0x7f, 0x69, 0x01], &mut bus);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.a, 0x7f);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.a, 0x80);
+        assert!(cpu.flag(OVERFLOW));
+        assert!(!cpu.flag(CARRY));
+    }
+
+    #[test]
+    fn sbc_borrow() {
+        let mut bus = TestBus::new();
+        let mut cpu = run(&[0x38, 0xe9, 0x01], &mut bus);
+        cpu.step(&mut bus);
+        cpu.a = 0;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.a, 0xff);
+        assert!(!cpu.flag(CARRY));
+    }
+
+    #[test]
+    fn jsr_and_rts_round_trip() {
+        let mut bus = TestBus::new();
+        // JSR $8006; at $8006: RTS. Return address is $8002 -> RTS goes to $8003.
+        let mut cpu = run(&[0x20, 0x06, 0x80, 0xa9, 0x42], &mut bus);
+        bus.mem[0x8006] = 0x60;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x8006);
+        assert_eq!(cpu.sp, 0xfb);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x8003);
+        assert_eq!(cpu.sp, 0xfd);
+    }
+
+    #[test]
+    fn brk_uses_irq_vector_and_sets_break() {
+        let mut bus = TestBus::new();
+        bus.mem[0xfffe] = 0x00;
+        bus.mem[0xffff] = 0x90;
+        bus.mem[0xfffc] = 0x00;
+        bus.mem[0xfffd] = 0x80;
+        let mut cpu = run(&[0x00], &mut bus);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x9000);
+        assert!(!cpu.flag(BREAK)); // B is set only in the pushed status byte
+        assert!(cpu.flag(INTERRUPT_DISABLE));
+    }
+
+    #[test]
+    fn indirect_jmp_wraps_within_page() {
+        let mut bus = TestBus::new();
+        bus.mem[0x8000] = 0x6c;
+        bus.mem[0x8001] = 0xff;
+        bus.mem[0x8002] = 0x02;
+        bus.mem[0x02ff] = 0x34;
+        bus.mem[0x0200] = 0x12;
+        bus.mem[0x0300] = 0x99;
+        let mut cpu = run(&[0x6c, 0xff, 0x02], &mut bus);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x1234);
+    }
+
+    #[test]
+    fn nop_variants_consume_expected_bytes() {
+        let mut bus = TestBus::new();
+        let mut cpu = run(&[0x1a, 0xea], &mut bus);
+        assert_eq!(cpu.step(&mut bus), 2);
+        assert_eq!(cpu.pc, 0x8001);
+        assert_eq!(cpu.step(&mut bus), 2);
+        assert_eq!(cpu.pc, 0x8002);
+    }
+}

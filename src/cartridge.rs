@@ -1,0 +1,634 @@
+//! iNES cartridge images and the first five mapper families.
+//!
+//! The cartridge owns PRG/CHR storage and mapper registers. The PPU reaches CHR
+//! through [`ChrBus`], so bank switches affect pattern reads immediately.
+
+use crate::ppu::{ChrBus, Mirroring};
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+
+const PRG_16K: usize = 16 * 1024;
+const PRG_8K: usize = 8 * 1024;
+const CHR_4K: usize = 4 * 1024;
+const CHR_8K: usize = 8 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct Cartridge {
+    pub mapper: u8,
+    pub prg_rom: Vec<u8>,
+    pub chr_rom: Vec<u8>,
+    pub chr_is_ram: bool,
+    pub prg_ram: Vec<u8>,
+    pub battery: bool,
+    pub mirroring: Mirroring,
+    prg_ram_enabled: bool,
+    prg_ram_write_protected: bool,
+
+    // MMC1 serial interface.
+    mmc1_shift: u8,
+    mmc1_write_count: u8,
+    mmc1_control: u8,
+    mmc1_chr0: u8,
+    mmc1_chr1: u8,
+    mmc1_prg: u8,
+
+    // UxROM and CNROM bank registers.
+    uxrom_prg_bank: u8,
+    cnrom_chr_bank: u8,
+
+    // MMC3 bank and interrupt registers.
+    mmc3_select: u8,
+    mmc3_banks: [u8; 8],
+    mmc3_prg_mode: bool,
+    mmc3_chr_mode: bool,
+    mmc3_irq_latch: u8,
+    mmc3_irq_counter: u8,
+    mmc3_irq_reload: bool,
+    mmc3_irq_enable: bool,
+    mmc3_a12_high: bool,
+    irq: bool,
+    /// FNV-1a of PRG + CHR ROM: lets a save state refuse a foreign ROM.
+    pub rom_id: u64,
+}
+
+impl Cartridge {
+    pub fn from_ines(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 16 || bytes[0..4] != *b"NES\x1a" {
+            return Err("not an iNES image: missing NES\\x1a header".into());
+        }
+        if bytes[7] & 0x0c == 0x08 {
+            return Err("NES 2.0 headers are not supported yet; convert to iNES".into());
+        }
+
+        let prg_len = bytes[4] as usize * PRG_16K;
+        let chr_len = bytes[5] as usize * CHR_8K;
+        if prg_len == 0 {
+            return Err("iNES image has no PRG ROM".into());
+        }
+        let trainer_len = if bytes[6] & 0x04 != 0 { 512 } else { 0 };
+        let prg_start = 16 + trainer_len;
+        let expected = prg_start + prg_len + chr_len;
+        if bytes.len() < expected {
+            return Err(format!(
+                "truncated iNES image: need {expected} bytes, got {}",
+                bytes.len()
+            ));
+        }
+
+        let flags6 = bytes[6];
+        let flags7 = bytes[7];
+        let mapper = (flags6 >> 4) | (flags7 & 0xf0);
+        if !matches!(mapper, 0..=4) {
+            return Err(format!("mapper {mapper} is not implemented"));
+        }
+
+        let prg_rom = bytes[prg_start..prg_start + prg_len].to_vec();
+        let chr_is_ram = chr_len == 0;
+        let chr_rom = if chr_is_ram {
+            vec![0; CHR_8K]
+        } else {
+            bytes[prg_start + prg_len..expected].to_vec()
+        };
+        let mirroring = if flags6 & 0x08 != 0 {
+            Mirroring::FourScreen
+        } else if flags6 & 0x01 != 0 {
+            Mirroring::Vertical
+        } else {
+            Mirroring::Horizontal
+        };
+
+        let mut cart = Self {
+            mapper,
+            prg_rom,
+            chr_rom,
+            chr_is_ram,
+            prg_ram: vec![0; PRG_8K],
+            battery: flags6 & 0x02 != 0,
+            mirroring,
+            prg_ram_enabled: true,
+            prg_ram_write_protected: false,
+            mmc1_shift: 0x10,
+            mmc1_write_count: 0,
+            mmc1_control: 0x0c,
+            mmc1_chr0: 0,
+            mmc1_chr1: 0,
+            mmc1_prg: 0,
+            uxrom_prg_bank: 0,
+            cnrom_chr_bank: 0,
+            mmc3_select: 0,
+            mmc3_banks: [0; 8],
+            mmc3_prg_mode: false,
+            mmc3_chr_mode: false,
+            mmc3_irq_latch: 0,
+            mmc3_irq_counter: 0,
+            mmc3_irq_reload: false,
+            mmc3_irq_enable: false,
+            mmc3_a12_high: false,
+            irq: false,
+            rom_id: 0,
+        };
+        cart.rom_id = cart.compute_rom_id();
+        cart.apply_mapper_defaults();
+        Ok(cart)
+    }
+
+    fn compute_rom_id(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in self.prg_rom.iter().chain(self.chr_rom.iter()) {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    fn apply_mapper_defaults(&mut self) {
+        match self.mapper {
+            1 => {
+                self.mmc1_control = 0x0c;
+                self.mmc1_shift = 0x10;
+                self.update_mmc1_mirroring();
+            }
+            4 => {
+                // MMC3 starts with the first two 8 KiB PRG slots banked and the
+                // last slot fixed. All bank numbers are masked at read time.
+                self.mmc3_banks = [0; 8];
+            }
+            _ => {}
+        }
+    }
+
+    fn prg_len(&self) -> usize {
+        self.prg_rom.len()
+    }
+
+    fn chr_len(&self) -> usize {
+        self.chr_rom.len().max(1)
+    }
+
+    fn wrap_index(index: usize, len: usize) -> usize {
+        if len == 0 { 0 } else { index % len }
+    }
+
+    pub fn read_prg(&self, addr: u16) -> u8 {
+        let offset = (addr as usize).saturating_sub(0x8000);
+        let index = match self.mapper {
+            0 => {
+                if self.prg_len() == PRG_16K {
+                    offset & (PRG_16K - 1)
+                } else {
+                    offset
+                }
+            }
+            1 => self.mmc1_prg_index(offset),
+            2 => {
+                let banks = (self.prg_len() / PRG_16K).max(1);
+                if offset < PRG_16K {
+                    Self::wrap_index(self.uxrom_prg_bank as usize * PRG_16K, self.prg_len())
+                        + (offset & (PRG_16K - 1))
+                } else {
+                    (banks - 1) * PRG_16K + (offset - PRG_16K)
+                }
+            }
+            3 => {
+                if self.prg_len() == PRG_16K {
+                    offset & (PRG_16K - 1)
+                } else {
+                    offset
+                }
+            }
+            4 => self.mmc3_prg_index(offset),
+            _ => offset,
+        };
+        self.prg_rom.get(Self::wrap_index(index, self.prg_len())).copied().unwrap_or(0)
+    }
+
+    fn mmc1_prg_index(&self, offset: usize) -> usize {
+        let mode = (self.mmc1_control >> 2) & 3;
+        let bank_count = (self.prg_len() / PRG_16K).max(1);
+        match mode {
+            0 | 1 => {
+                let bank = (self.mmc1_prg as usize & !1) % bank_count;
+                bank * PRG_16K + offset
+            }
+            2 => {
+                if offset < PRG_16K {
+                    0
+                } else {
+                    Self::wrap_index(self.mmc1_prg as usize, bank_count) * PRG_16K
+                        + (offset - PRG_16K)
+                }
+            }
+            _ => {
+                if offset < PRG_16K {
+                    Self::wrap_index(self.mmc1_prg as usize, bank_count) * PRG_16K + offset
+                } else {
+                    (bank_count - 1) * PRG_16K + (offset - PRG_16K)
+                }
+            }
+        }
+    }
+
+    fn mmc3_prg_index(&self, offset: usize) -> usize {
+        let slot = offset / PRG_8K;
+        let within = offset % PRG_8K;
+        let bank_count = (self.prg_len() / PRG_8K).max(1);
+        let last = bank_count - 1;
+        let second_last = last.saturating_sub(1);
+        let bank = match (slot, self.mmc3_prg_mode) {
+            (0, false) => self.mmc3_banks[6] as usize,
+            (0, true) => second_last,
+            (1, _) => self.mmc3_banks[7] as usize,
+            (2, false) => second_last,
+            (2, true) => self.mmc3_banks[6] as usize,
+            (3, _) => last,
+            _ => 0,
+        };
+        Self::wrap_index(bank, bank_count) * PRG_8K + within
+    }
+
+    pub fn write_prg(&mut self, addr: u16, value: u8) {
+        match addr {
+            0x6000..=0x7fff => {
+                if self.prg_ram_enabled && !self.prg_ram_write_protected {
+                    let index = (addr as usize - 0x6000) & (PRG_8K - 1);
+                    self.prg_ram[index] = value;
+                }
+            }
+            0x8000..=0xffff => match self.mapper {
+                1 => self.mmc1_write(addr, value),
+                2 => self.uxrom_prg_bank = value,
+                3 => self.cnrom_chr_bank = value,
+                4 => self.mmc3_write(addr, value),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    pub fn read_prg_ram(&self, addr: u16) -> u8 {
+        if !self.prg_ram_enabled {
+            return 0;
+        }
+        let index = (addr as usize).saturating_sub(0x6000) & (PRG_8K - 1);
+        self.prg_ram.get(index).copied().unwrap_or(0)
+    }
+
+    fn mmc1_write(&mut self, addr: u16, value: u8) {
+        if value & 0x80 != 0 {
+            self.mmc1_shift = 0x10;
+            self.mmc1_write_count = 0;
+            self.mmc1_control |= 0x0c;
+            self.update_mmc1_mirroring();
+            return;
+        }
+
+        self.mmc1_shift = (self.mmc1_shift >> 1) | ((value & 1) << 4);
+        self.mmc1_write_count += 1;
+        if self.mmc1_write_count < 5 {
+            return;
+        }
+
+        let complete = self.mmc1_shift;
+        self.mmc1_shift = 0x10;
+        self.mmc1_write_count = 0;
+        match (addr >> 13) & 3 {
+            0 => {
+                self.mmc1_control = complete & 0x1f;
+                self.update_mmc1_mirroring();
+            }
+            1 => self.mmc1_chr0 = complete,
+            2 => self.mmc1_chr1 = complete,
+            _ => self.mmc1_prg = complete,
+        }
+    }
+
+    fn update_mmc1_mirroring(&mut self) {
+        self.mirroring = match self.mmc1_control & 3 {
+            0 => Mirroring::OneScreenLow,
+            1 => Mirroring::OneScreenHigh,
+            2 => Mirroring::Vertical,
+            _ => Mirroring::Horizontal,
+        };
+    }
+
+    fn mmc3_write(&mut self, addr: u16, value: u8) {
+        match addr {
+            0x8000..=0x9fff if addr & 1 == 0 => {
+                self.mmc3_select = value;
+                self.mmc3_prg_mode = value & 0x40 != 0;
+                self.mmc3_chr_mode = value & 0x80 != 0;
+            }
+            0x8000..=0x9fff => self.mmc3_banks[(self.mmc3_select & 7) as usize] = value,
+            0xa000..=0xbfff if addr & 1 == 0 => {
+                // Bit 0: 0 = vertical, 1 = horizontal.
+                self.mirroring = if value & 1 != 0 { Mirroring::Horizontal } else { Mirroring::Vertical };
+            }
+            0xa000..=0xbfff => {
+                self.prg_ram_enabled = value & 0x80 != 0;
+                self.prg_ram_write_protected = value & 0x40 != 0;
+            }
+            0xc000..=0xdfff if addr & 1 == 0 => self.mmc3_irq_latch = value,
+            0xc000..=0xdfff => self.mmc3_irq_reload = true,
+            0xe000..=0xffff if addr & 1 == 0 => {
+                self.mmc3_irq_enable = false;
+                self.irq = false;
+            }
+            0xe000..=0xffff => self.mmc3_irq_enable = true,
+            _ => {}
+        }
+    }
+
+    pub fn read_chr(&mut self, addr: u16) -> u8 {
+        let offset = addr as usize & 0x1fff;
+        let index = match self.mapper {
+            0 | 3 if self.mapper == 0 => offset,
+            1 => self.mmc1_chr_index(offset),
+            2 => offset, // UxROM boards normally use CHR RAM.
+            3 => Self::wrap_index(self.cnrom_chr_bank as usize * CHR_8K + offset, self.chr_len()),
+            4 => self.mmc3_chr_index(offset),
+            _ => offset,
+        };
+        self.chr_rom.get(Self::wrap_index(index, self.chr_len())).copied().unwrap_or(0)
+    }
+
+    fn mmc1_chr_index(&self, offset: usize) -> usize {
+        if self.mmc1_control & 0x10 == 0 {
+            let bank = (self.mmc1_chr0 as usize & !1) % (self.chr_len() / CHR_4K).max(1);
+            bank * CHR_4K + offset
+        } else if offset < CHR_4K {
+            Self::wrap_index(self.mmc1_chr0 as usize, (self.chr_len() / CHR_4K).max(1)) * CHR_4K
+                + offset
+        } else {
+            Self::wrap_index(self.mmc1_chr1 as usize, (self.chr_len() / CHR_4K).max(1)) * CHR_4K
+                + (offset - CHR_4K)
+        }
+    }
+
+    fn mmc3_chr_index(&self, offset: usize) -> usize {
+        // Standard MMC3 CHR layout (in 1 KiB units):
+        //   $0000/$0400 -> R0 even/odd, $0800/$0c00 -> R1 even/odd,
+        //   $1000 -> R2, $1400 -> R3, $1800 -> R4, $1c00 -> R5.
+        // CHR mode swaps the two halves.
+        let slot = offset / 0x400;
+        let within = offset % 0x400;
+        let slot = if self.mmc3_chr_mode { slot ^ 4 } else { slot };
+        let bank = match slot {
+            0 => self.mmc3_banks[0] as usize & !1,
+            1 => self.mmc3_banks[0] as usize | 1,
+            2 => self.mmc3_banks[1] as usize & !1,
+            3 => self.mmc3_banks[1] as usize | 1,
+            4 => self.mmc3_banks[2] as usize,
+            5 => self.mmc3_banks[3] as usize,
+            6 => self.mmc3_banks[4] as usize,
+            7 => self.mmc3_banks[5] as usize,
+            _ => 0,
+        };
+        Self::wrap_index(bank * 0x400 + within, self.chr_len())
+    }
+
+    pub fn write_chr(&mut self, addr: u16, value: u8) {
+        if !self.chr_is_ram {
+            return;
+        }
+        let offset = addr as usize & 0x1fff;
+        // CHR RAM boards in this first version use a linear 8 KiB window.
+        // Mapper-specific CHR banking for writable CHR is intentionally not
+        // silently emulated as ROM.
+        let index = if self.mapper == 3 {
+            Self::wrap_index(self.cnrom_chr_bank as usize * CHR_8K + offset, self.chr_len())
+        } else {
+            offset
+        };
+        if let Some(byte) = self.chr_rom.get_mut(index) {
+            *byte = value;
+        }
+    }
+
+    pub fn clock_a12(&mut self, high: bool) {
+        if self.mapper != 4 {
+            return;
+        }
+        if self.mmc3_irq_reload {
+            self.mmc3_irq_counter = self.mmc3_irq_latch;
+            self.mmc3_irq_reload = false;
+        }
+        if high && !self.mmc3_a12_high {
+            if self.mmc3_irq_counter == 0 {
+                self.mmc3_irq_counter = self.mmc3_irq_latch;
+            } else {
+                self.mmc3_irq_counter -= 1;
+            }
+            if self.mmc3_irq_counter == 0 && self.mmc3_irq_enable {
+                self.irq = true;
+            }
+        }
+        self.mmc3_a12_high = high;
+    }
+
+    pub fn irq_pending(&self) -> bool {
+        self.irq
+    }
+
+    pub fn clear_irq(&mut self) {
+        self.irq = false;
+    }
+
+    pub fn load_battery(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
+        if !self.battery {
+            return Ok(());
+        }
+        let path = path.as_ref();
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                if bytes.len() != self.prg_ram.len() {
+                    return Err(format!("battery file has {} bytes, expected {}", bytes.len(), self.prg_ram.len()));
+                }
+                self.prg_ram.copy_from_slice(&bytes);
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+        }
+    }
+
+    pub fn save_battery(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        if !self.battery {
+            return Ok(());
+        }
+        let path = path.as_ref();
+        std::fs::write(path, &self.prg_ram)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+
+    /// Mutable mapper state for save states. PRG/CHR ROM is fixed by the
+    /// image, so only writable CHR RAM and PRG RAM are included.
+    pub fn save(&self, w: &mut crate::state::Writer) {
+        w.bytes(&self.prg_ram);
+        w.u8(self.mirroring as u8);
+        w.bool(self.chr_is_ram);
+        if self.chr_is_ram {
+            w.bytes(&self.chr_rom);
+        }
+        w.bool(self.prg_ram_enabled);
+        w.bool(self.prg_ram_write_protected);
+        w.u8(self.mmc1_shift);
+        w.u8(self.mmc1_write_count);
+        w.u8(self.mmc1_control);
+        w.u8(self.mmc1_chr0);
+        w.u8(self.mmc1_chr1);
+        w.u8(self.mmc1_prg);
+        w.u8(self.uxrom_prg_bank);
+        w.u8(self.cnrom_chr_bank);
+        w.u8(self.mmc3_select);
+        w.bytes(&self.mmc3_banks);
+        w.bool(self.mmc3_prg_mode);
+        w.bool(self.mmc3_chr_mode);
+        w.u8(self.mmc3_irq_latch);
+        w.u8(self.mmc3_irq_counter);
+        w.bool(self.mmc3_irq_reload);
+        w.bool(self.mmc3_irq_enable);
+        w.bool(self.mmc3_a12_high);
+        w.bool(self.irq);
+    }
+
+    pub fn load(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
+        let ram_len = self.prg_ram.len();
+        let ram = r.bytes(ram_len)?;
+        self.prg_ram.copy_from_slice(ram);
+        self.mirroring = match r.u8()? {
+            0 => Mirroring::Horizontal,
+            1 => Mirroring::Vertical,
+            2 => Mirroring::OneScreenLow,
+            3 => Mirroring::OneScreenHigh,
+            4 => Mirroring::FourScreen,
+            other => return Err(format!("state: bad mirroring {other}")),
+        };
+        let chr_is_ram = r.bool()?;
+        if chr_is_ram != self.chr_is_ram {
+            return Err("state: cartridge CHR type differs from the loaded ROM".into());
+        }
+        if self.chr_is_ram {
+            let n = self.chr_rom.len();
+            let data = r.bytes(n)?;
+            self.chr_rom.copy_from_slice(data);
+        }
+        self.prg_ram_enabled = r.bool()?;
+        self.prg_ram_write_protected = r.bool()?;
+        self.mmc1_shift = r.u8()?;
+        self.mmc1_write_count = r.u8()?;
+        self.mmc1_control = r.u8()?;
+        self.mmc1_chr0 = r.u8()?;
+        self.mmc1_chr1 = r.u8()?;
+        self.mmc1_prg = r.u8()?;
+        self.uxrom_prg_bank = r.u8()?;
+        self.cnrom_chr_bank = r.u8()?;
+        self.mmc3_select = r.u8()?;
+        self.mmc3_banks.copy_from_slice(r.bytes(8)?);
+        self.mmc3_prg_mode = r.bool()?;
+        self.mmc3_chr_mode = r.bool()?;
+        self.mmc3_irq_latch = r.u8()?;
+        self.mmc3_irq_counter = r.u8()?;
+        self.mmc3_irq_reload = r.bool()?;
+        self.mmc3_irq_enable = r.bool()?;
+        self.mmc3_a12_high = r.bool()?;
+        self.irq = r.bool()?;
+        Ok(())
+    }
+}
+
+impl ChrBus for Rc<RefCell<Cartridge>> {
+    fn read_chr(&mut self, addr: u16) -> u8 {
+        self.borrow_mut().read_chr(addr)
+    }
+
+    fn write_chr(&mut self, addr: u16, value: u8) {
+        self.borrow_mut().write_chr(addr, value);
+    }
+
+    fn clock_a12(&mut self, high: bool) {
+        self.borrow_mut().clock_a12(high);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(mapper: u8, prg_banks: usize, chr_banks: usize) -> Vec<u8> {
+        let mut bytes = vec![0; 16 + prg_banks * PRG_16K + chr_banks * CHR_8K];
+        bytes[0..4].copy_from_slice(b"NES\x1a");
+        bytes[4] = prg_banks as u8;
+        bytes[5] = chr_banks as u8;
+        bytes[6] = mapper << 4;
+        bytes[7] = mapper & 0xf0;
+        for (i, byte) in bytes[16..16 + prg_banks * PRG_16K].iter_mut().enumerate() {
+            *byte = (i / PRG_16K) as u8;
+        }
+        bytes
+    }
+
+    #[test]
+    fn nrom_mirrors_a_16k_prg_image() {
+        let cart = Cartridge::from_ines(&image(0, 1, 1)).unwrap();
+        assert_eq!(cart.read_prg(0x8000), cart.read_prg(0xc000));
+        assert_eq!(cart.read_prg(0x8001), 0);
+    }
+
+    #[test]
+    fn uxrom_switches_the_lower_bank_and_fixes_the_last() {
+        let mut cart = Cartridge::from_ines(&image(2, 4, 0)).unwrap();
+        cart.write_prg(0x8000, 2);
+        assert_eq!(cart.read_prg(0x8000), 2);
+        assert_eq!(cart.read_prg(0xc000), 3);
+    }
+
+    #[test]
+    fn mmc1_uses_five_serial_bits() {
+        let mut cart = Cartridge::from_ines(&image(1, 4, 1)).unwrap();
+        // PRG mode 3, bank 2, sent least-significant bit first.
+        for bit in [0, 1, 0, 0, 1] {
+            cart.write_prg(0xe000, bit);
+        }
+        assert_eq!(cart.mmc1_prg, 0b10010);
+        assert_eq!(cart.read_prg(0xc000), 3);
+    }
+
+    #[test]
+    fn mmc3_maps_chr_banks_in_two_halves() {
+        let mut cart = Cartridge::from_ines(&image(4, 2, 8)).unwrap();
+        for row in 0..8 * CHR_8K { cart.chr_rom[row] = (row / 0x400) as u8; }
+        // SELECT=0, then write R0=2 (2 KiB at $0000 -> banks 2,3).
+        cart.write_prg(0x8000, 0);
+        cart.write_prg(0x8001, 2);
+        assert_eq!(cart.read_chr(0x0000), 2);
+        assert_eq!(cart.read_chr(0x0400), 3);
+        // R2=5 -> 1 KiB at $1000.
+        cart.write_prg(0x8000, 2);
+        cart.write_prg(0x8001, 5);
+        assert_eq!(cart.read_chr(0x1000), 5);
+        // CHR mode swaps the halves: R2 (bank 5) now at $0000, R0 (bank 2) at $1000.
+        cart.write_prg(0x8000, 0x80);
+        assert_eq!(cart.read_chr(0x0000), 5);
+        assert_eq!(cart.read_chr(0x1000), 2);
+    }
+
+    #[test]
+    fn mmc3_irq_clocks_on_a12_rising_edge() {
+        let mut cart = Cartridge::from_ines(&image(4, 2, 8)).unwrap();
+        cart.write_prg(0xc000, 1); // IRQ latch = 1
+        cart.write_prg(0xc001, 0); // reload
+        cart.write_prg(0xe001, 1); // enable
+        assert!(!cart.irq_pending());
+        cart.clock_a12(true);  // rising edge: reload -> counter 1, decrement to 0
+        assert!(cart.irq_pending());
+    }
+
+    #[test]
+    fn rejects_unknown_mapper() {
+        let mut bytes = image(15, 1, 1);
+        bytes[6] = 15 << 4;
+        bytes[7] = 0;
+        assert!(Cartridge::from_ines(&bytes).is_err());
+    }
+}
