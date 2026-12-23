@@ -5,8 +5,9 @@
 ### New
 
 - Picture filters: Scale2x, xBR, AMD FidelityFX FSR 1 (EASU + RCAS, ported
-  to the CPU), a CRT look and NTSC composite. Choose under Picture in the menus or with F2;
-  `--filter` for `--window`, `--dump-scale` for upscaled PNG dumps.
+  to the CPU), a CRT look and NTSC composite. Choose under Picture in the
+  menus or with F2; `--filter` for `--window`, `--dump-scale` for upscaled
+  PNG dumps.
 - Gamepads: XInput on Windows, evdev on Linux, no extra libraries. Back +
   Start opens the pause menu; the pad also drives the menus.
 - Rewind: hold R (or LB on a pad) to go back up to 15 seconds, at twice
@@ -34,6 +35,15 @@
   Games that update a status bar or text this way lost letters.
 - An IRQ pending at CLI now waits one instruction, and one arriving
   just as SEI or PLP sets I still gets in, as on hardware.
+- The CPU makes the 6502's dummy reads: indexed addressing that crosses a
+  page, and every indexed store and read-modify-write, first reads the
+  address before the carry. Registers that react to reads ($2002, $2007,
+  $4015, controllers) see them as on hardware.
+- Reading a write-only PPU register, or the undriven bits of $2002 and
+  palette reads, gives the last value written to the PPU (open bus),
+  fading after about 600 ms; OAM attribute bytes read back without bits
+  2-4.
+- `--help` prints to stdout and succeeds; `--version` added.
 - CPU cycle counts for all addressing modes (nestest matches all 8991
   instructions; blargg instr_timing passes).
 - MMC3 scanline IRQ: clocked by PPU A12 at the hardware's fetch times and

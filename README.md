@@ -131,6 +131,8 @@ Checked against the standard community test ROMs
 | nestest (log compare, unofficial opcodes included) | all 8991 instructions |
 | blargg instr_test-v5 | 16 / 16 |
 | blargg instr_timing | 2 / 2 |
+| blargg instr_misc | 4 / 4 |
+| bisqwit cpu_dummy_reads | 1 / 1 |
 | blargg cpu_interrupts_v2 | 1 / 5 |
 | blargg ppu_vbl_nmi | 6 / 10 |
 | blargg sprite_hit_tests | 11 / 11 |
@@ -139,10 +141,12 @@ Checked against the standard community test ROMs
 | blargg apu 2005 | 7 / 11 |
 | blargg mmc3_test_2 | 4 / 6 (6 tests the other MMC3 revision) |
 | blargg ppu_tests 2005 | 4 / 5 |
+| blargg ppu_open_bus | 1 / 1 |
+| bisqwit test_ppu_read_buffer | 1 / 1 |
 
 The failures are timing within a single CPU instruction (interrupt
-latency, NMI timing to the dot, APU register writes that land on a clock,
-dummy reads) and the hardware's sprite-overflow evaluation bug. Games
+latency, NMI timing to the dot, the double write of read-modify-write
+instructions) and the hardware's sprite-overflow evaluation bug. Games
 rarely depend on these.
 
 ## Tests

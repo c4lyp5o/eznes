@@ -155,16 +155,34 @@ impl Cpu {
         lo | (hi << 8)
     }
 
+    /// `base + index` for a read: crossing a page costs a cycle, spent
+    /// reading the address before its high byte was carried (a dummy read
+    /// that I/O registers notice).
+    fn indexed_read(bus: &mut impl Bus, base: u16, index: u8) -> (u16, bool) {
+        let addr = base.wrapping_add(index as u16);
+        let crossed = (base & 0xff00) != (addr & 0xff00);
+        if crossed {
+            bus.read((base & 0xff00) | (addr & 0x00ff));
+        }
+        (addr, crossed)
+    }
+
+    /// `base + index` for a write or read-modify-write: the dummy read of
+    /// the uncarried address always happens.
+    fn indexed_write(bus: &mut impl Bus, base: u16, index: u8) -> u16 {
+        let addr = base.wrapping_add(index as u16);
+        bus.read((base & 0xff00) | (addr & 0x00ff));
+        addr
+    }
+
     fn addr_abx(&mut self, bus: &mut impl Bus) -> (u16, bool) {
         let base = self.addr_abs(bus);
-        let addr = base.wrapping_add(self.x as u16);
-        (addr, (base & 0xff00) != (addr & 0xff00))
+        Self::indexed_read(bus, base, self.x)
     }
 
     fn addr_aby(&mut self, bus: &mut impl Bus) -> (u16, bool) {
         let base = self.addr_abs(bus);
-        let addr = base.wrapping_add(self.y as u16);
-        (addr, (base & 0xff00) != (addr & 0xff00))
+        Self::indexed_read(bus, base, self.y)
     }
 
     fn addr_indx(&mut self, bus: &mut impl Bus) -> u16 {
@@ -172,11 +190,15 @@ impl Cpu {
         self.read16_zero_page(bus, zp as u8)
     }
 
-    fn addr_indy(&mut self, bus: &mut impl Bus) -> (u16, bool) {
+    /// The (zp),Y pointer, before Y is added.
+    fn indy_base(&mut self, bus: &mut impl Bus) -> u16 {
         let zp = self.addr_zp(bus) as u8;
-        let base = self.read16_zero_page(bus, zp);
-        let addr = base.wrapping_add(self.y as u16);
-        (addr, (base & 0xff00) != (addr & 0xff00))
+        self.read16_zero_page(bus, zp)
+    }
+
+    fn addr_indy(&mut self, bus: &mut impl Bus) -> (u16, bool) {
+        let base = self.indy_base(bus);
+        Self::indexed_read(bus, base, self.y)
     }
 
     fn branch(&mut self, _bus: &mut impl Bus, offset: i8, condition: bool) -> u8 {
@@ -326,10 +348,10 @@ impl Cpu {
                     0x85 => { let a = self.addr_zp(bus); bus.write(a, self.a); }
                     0x95 => { let a = self.addr_zpx(bus); bus.write(a, self.a); }
                     0x8d => { let a = self.addr_abs(bus); bus.write(a, self.a); }
-                    0x9d => { let a = self.addr_abs(bus).wrapping_add(self.x as u16); bus.write(a, self.a); }
-                    0x99 => { let a = self.addr_abs(bus).wrapping_add(self.y as u16); bus.write(a, self.a); }
+                    0x9d => { let b = self.addr_abs(bus); let a = Self::indexed_write(bus, b, self.x); bus.write(a, self.a); }
+                    0x99 => { let b = self.addr_abs(bus); let a = Self::indexed_write(bus, b, self.y); bus.write(a, self.a); }
                     0x81 => { let a = self.addr_indx(bus); bus.write(a, self.a); }
-                    0x91 => { let a = self.addr_indy(bus).0; bus.write(a, self.a); }
+                    0x91 => { let b = self.indy_base(bus); let a = Self::indexed_write(bus, b, self.y); bus.write(a, self.a); }
                     _ => unreachable!(),
                 }
                 // Stores always take the indexed worst case; no page-cross extra.
@@ -772,12 +794,21 @@ impl Cpu {
     fn combo_addr(&mut self, opcode: u8, bus: &mut impl Bus) -> u16 {
         match opcode & 0x1f {
             0x03 => self.addr_indx(bus),
-            0x13 => self.addr_indy(bus).0,
+            0x13 => {
+                let b = self.indy_base(bus);
+                Self::indexed_write(bus, b, self.y)
+            }
             0x07 => self.addr_zp(bus),
             0x17 => self.addr_zpx(bus),
             0x0f => self.addr_abs(bus),
-            0x1f => self.addr_abx(bus).0,
-            0x1b => self.addr_aby(bus).0,
+            0x1f => {
+                let b = self.addr_abs(bus);
+                Self::indexed_write(bus, b, self.x)
+            }
+            0x1b => {
+                let b = self.addr_abs(bus);
+                Self::indexed_write(bus, b, self.y)
+            }
             _ => unreachable!("not a combined RMW opcode: {opcode:#04x}"),
         }
     }
@@ -785,7 +816,7 @@ impl Cpu {
     /// SHY/SHX/SHA/TAS: store `value & (high byte of base + 1)` at base +
     /// `index`; on a page cross the stored value also becomes the high byte.
     fn unstable_store(&mut self, bus: &mut impl Bus, base: u16, index: u8, value: u8) {
-        let addr = base.wrapping_add(index as u16);
+        let addr = Self::indexed_write(bus, base, index);
         let v = value & ((base >> 8) as u8).wrapping_add(1);
         let addr = if (base ^ addr) & 0xff00 != 0 { (addr & 0x00ff) | ((v as u16) << 8) } else { addr };
         bus.write(addr, v);
@@ -824,7 +855,10 @@ impl Cpu {
             0x06 => self.addr_zp(bus),
             0x16 => self.addr_zpx(bus),
             0x0e => self.addr_abs(bus),
-            0x1e => self.addr_abs(bus).wrapping_add(self.x as u16),
+            0x1e => {
+                let b = self.addr_abs(bus);
+                Self::indexed_write(bus, b, self.x)
+            }
             _ => unreachable!("not a RMW opcode: {opcode:#04x}"),
         }
     }
@@ -998,6 +1032,40 @@ mod tests {
         let mut cpu = Cpu::new();
         cpu.reset(bus);
         cpu
+    }
+
+    #[test]
+    fn indexed_addressing_makes_the_dummy_reads() {
+        // A bus that records which addresses were read.
+        struct Spy(Vec<u16>, [u8; 0x10000]);
+        impl Bus for Spy {
+            fn read(&mut self, addr: u16) -> u8 { self.0.push(addr); self.1[addr as usize] }
+            fn write(&mut self, addr: u16, value: u8) { self.1[addr as usize] = value; }
+            fn tick(&mut self, _: u64) {}
+        }
+        let dummy = |program: &[u8], x: u8, y: u8| {
+            let mut bus = Spy(Vec::new(), [0; 0x10000]);
+            bus.1[0x8000..0x8000 + program.len()].copy_from_slice(program);
+            bus.1[0x0010] = 0xf0; // (zp),Y pointer: $20f0
+            bus.1[0x0011] = 0x20;
+            bus.1[0xfffd] = 0x80;
+            let mut cpu = Cpu::new();
+            cpu.reset(&mut bus);
+            (cpu.x, cpu.y) = (x, y);
+            bus.0.clear();
+            cpu.step(&mut bus);
+            bus.0[program.len()..].to_vec()
+        };
+        // LDA $20f0,X crossing a page: reads $2001 (uncarried), then $2101.
+        assert_eq!(dummy(&[0xbd, 0xf0, 0x20], 0x11, 0), [0x2001, 0x2101]);
+        // Not crossing: one read.
+        assert_eq!(dummy(&[0xbd, 0xf0, 0x20], 0x01, 0), [0x20f1]);
+        // STA $2000,Y always reads first (here $2007), then writes.
+        assert_eq!(dummy(&[0x99, 0x00, 0x20], 0, 7), [0x2007]);
+        // LDA ($10),Y crossing: pointer bytes, then $2001 and $2101.
+        assert_eq!(dummy(&[0xb1, 0x10], 0, 0x11), [0x0010, 0x0011, 0x2001, 0x2101]);
+        // INC $20f0,X: the dummy read, then the read-modify-write's own read.
+        assert_eq!(dummy(&[0xfe, 0xf0, 0x20], 0x01, 0), [0x20f1, 0x20f1]);
     }
 
     #[test]
