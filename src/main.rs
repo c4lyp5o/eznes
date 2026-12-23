@@ -12,6 +12,15 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Asked-for help and version go to stdout and succeed.
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{}", eznes::cli::USAGE);
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("eznes {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let options = Options::parse(args.clone())?;
 
     // The front end: `--ui`, or no arguments at all in a window build.

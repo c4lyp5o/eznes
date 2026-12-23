@@ -31,6 +31,8 @@ OPTIONS:
     --dump-scale <N>    Upscale the --dump picture 1, 2, 4 or 8 times
                         through --filter (default 1)
     --quiet             Suppress progress output
+    --version, -V       Print the version
+    --help, -h          Print this help
 ";
 
 #[derive(Clone, Debug)]
