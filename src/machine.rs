@@ -36,6 +36,11 @@ pub struct Machine {
     dma_page: Option<u8>,
     dma_offset: u8,
     dma_wait: bool,
+    /// Bus accesses so far in the current instruction (one per CPU cycle),
+    /// and the PPU dots already run for it: PPU register accesses first
+    /// catch the PPU up to the access's cycle. Transient, not saved.
+    bus_cycles: u32,
+    ppu_dots_run: u32,
     mirroring: Mirroring,
     pub sample_clock: f64,
 }
@@ -57,6 +62,8 @@ impl Machine {
             dma_page: None,
             dma_offset: 0,
             dma_wait: false,
+            bus_cycles: 0,
+            ppu_dots_run: 0,
             mirroring,
             sample_clock: 0.0,
         };
@@ -162,7 +169,18 @@ impl Machine {
         }
     }
 
+    /// Run the PPU up to the current bus cycle of the instruction, so a
+    /// register access sees it as the CPU would at that cycle.
+    fn catch_up_ppu(&mut self) {
+        let target = self.bus_cycles * 3;
+        if target > self.ppu_dots_run {
+            self.ppu.tick(target - self.ppu_dots_run, &mut self.cart, self.mirroring, &mut self.frame_rgb);
+            self.ppu_dots_run = target;
+        }
+    }
+
     fn ppu_read_register(&mut self, reg: u16) -> u8 {
+        self.catch_up_ppu();
         match reg {
             2 => self.ppu.read_status(),
             4 => self.ppu.read_oam(),
@@ -172,6 +190,7 @@ impl Machine {
     }
 
     fn ppu_write_register(&mut self, reg: u16, value: u8) {
+        self.catch_up_ppu();
         match reg {
             0 => self.ppu.write_ctrl(value),
             1 => self.ppu.write_mask(value),
@@ -202,14 +221,23 @@ impl Machine {
 
     /// Advance the PPU and APU by `dots` and update `cpu`'s interrupt lines.
     #[inline(always)]
-    fn service_ppu(&mut self, cpu: &mut Cpu, dots: u32) {
+    fn service_ppu(&mut self, cpu: &mut Cpu, cycles: u32) {
+        let dots = (cycles * 3).saturating_sub(self.ppu_dots_run);
+        self.ppu_dots_run = 0;
+        self.bus_cycles = 0;
         self.ppu.tick(dots, &mut self.cart, self.mirroring, &mut self.frame_rgb);
         if self.ppu.nmi_pending {
-            self.ppu.nmi_pending = false;
-            cpu.set_nmi();
+            if self.ppu.nmi_delay {
+                // Raised by the instruction's last cycle (a $2000 write):
+                // the CPU polled before it, so the NMI waits one more.
+                self.ppu.nmi_delay = false;
+            } else {
+                self.ppu.nmi_pending = false;
+                cpu.set_nmi();
+            }
         }
         let cart = &self.cart;
-        self.apu.clock(dots as u64 / 3, &mut |a| cart.read_prg(a));
+        self.apu.clock(cycles as u64, &mut |a| cart.read_prg(a));
         let irq = self.apu.irq_pending() || self.cart.irq_pending();
         cpu.set_irq(irq);
     }
@@ -228,7 +256,7 @@ impl Machine {
             self.run_oam_dma(cpu);
         }
         let cycles = cpu.step(&mut MachineBus { machine: self }) as u32;
-        self.service_ppu(cpu, cycles * 3);
+        self.service_ppu(cpu, cycles);
     }
 
     #[inline(never)]
@@ -242,7 +270,7 @@ impl Machine {
         self.ppu.write_oam_dma(&data);
         // Each byte is one OAM DMA cycle, plus one halt/alignment cycle; the
         // exact CPU stall ranges from 513 to 514 cycles. Use the common 513.
-        self.service_ppu(cpu, 513 * 3);
+        self.service_ppu(cpu, 513);
     }
 
     /// Run until the PPU has completed at least one frame. The picture is
@@ -350,11 +378,13 @@ struct MachineBus<'a> {
 impl Bus for MachineBus<'_> {
     #[inline(always)]
     fn read(&mut self, addr: u16) -> u8 {
+        self.machine.bus_cycles += 1;
         self.machine.cpu_read_byte(addr)
     }
 
     #[inline(always)]
     fn write(&mut self, addr: u16, value: u8) {
+        self.machine.bus_cycles += 1;
         self.machine.cpu_write_byte(addr, value);
     }
 

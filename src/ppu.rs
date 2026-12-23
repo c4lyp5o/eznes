@@ -118,6 +118,11 @@ pub struct Ppu {
     pub dot: u16,
     pub frame: u64,
     pub nmi_pending: bool,
+    /// `nmi_pending` came from a $2000 write: the CPU takes it one
+    /// instruction later. Transient, not saved.
+    pub nmi_delay: bool,
+    /// $2002 was read just before vblank: skip setting it this frame.
+    vbl_suppress: bool,
     pub frame_pending: bool,
     pub last_a12: bool,
     /// Derived from `oam` and the sprite size; not saved. Writes to `oam`
@@ -144,6 +149,8 @@ impl Ppu {
             dot: 0,
             frame: 0,
             nmi_pending: false,
+            nmi_delay: false,
+            vbl_suppress: false,
             frame_pending: false,
             last_a12: false,
             sprite_lines: SpriteLines::new(),
@@ -159,6 +166,16 @@ impl Ppu {
     fn increment(&self) -> u16 { if self.ppuctrl & 0x04 != 0 { 32 } else { 1 } }
 
     pub fn read_status(&mut self) -> u8 {
+        if self.scanline == 241 {
+            match self.dot {
+                // One clock before vblank: reads clear, and this frame's
+                // flag and NMI never happen.
+                1 => self.vbl_suppress = true,
+                // Just after: the flag reads set, but the NMI is cancelled.
+                2 | 3 => self.nmi_pending = false,
+                _ => {}
+            }
+        }
         let value = self.status;
         self.status &= !0x80;
         self.w = false;
@@ -189,10 +206,14 @@ impl Ppu {
     }
 
     pub fn write_ctrl(&mut self, value: u8) {
+        let was_enabled = self.nmi_enable();
         self.ppuctrl = value;
         self.t = (self.t & !0x0c00) | (((value as u16) & 3) << 10);
-        if self.nmi_enable() && self.status & 0x80 != 0 {
+        // Turning NMI on during vblank raises it; rewriting the bit while it
+        // is already on does not.
+        if !was_enabled && self.nmi_enable() && self.status & 0x80 != 0 {
             self.nmi_pending = true;
+            self.nmi_delay = true;
         }
     }
 
@@ -556,6 +577,8 @@ impl Ppu {
             257 => 257,
             d if self.scanline == 261 && d <= 304 => d.max(280) as u32,
             258..=321 => 321,
+            // The pre-render line may end a dot early (odd frames).
+            _ if self.scanline == 261 => 339,
             _ => 340,
         };
         if self.dot as u32 + dots <= limit {
@@ -576,9 +599,11 @@ impl Ppu {
 
             if self.dot == 1 {
                 if self.scanline == 241 {
-                    self.status |= 0x80;
-                    if self.nmi_enable() {
-                        self.nmi_pending = true;
+                    if !std::mem::take(&mut self.vbl_suppress) {
+                        self.status |= 0x80;
+                        if self.nmi_enable() {
+                            self.nmi_pending = true;
+                        }
                     }
                 } else if self.scanline == 261 {
                     self.status &= !0xe0;
@@ -612,12 +637,16 @@ impl Ppu {
                 256 => 257,
                 d if self.scanline == 261 && d < 304 => (d + 1).max(280),
                 d if d < 321 => 321,
+                d if self.scanline == 261 && d < 340 => 340,
                 _ => 341,
             };
             let step = (next - self.dot).min(remaining.min(341) as u16);
             remaining -= step as u32;
             self.dot += step;
-            if self.dot > 340 {
+            // With rendering on, odd frames skip the pre-render line's last
+            // dot.
+            let short = self.scanline == 261 && self.dot == 340 && self.frame & 1 == 1 && self.rendering_enabled();
+            if self.dot > 340 || short {
                 self.dot = 0;
                 self.scanline += 1;
                 if self.scanline > 261 {
