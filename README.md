@@ -113,14 +113,14 @@ Checked against the standard community test ROMs
 | blargg instr_test-v5 | 16 / 16 |
 | blargg instr_timing | 2 / 2 |
 | blargg ppu_vbl_nmi | 6 / 10 |
-| blargg sprite_hit_tests | 8 / 11 |
+| blargg sprite_hit_tests | 11 / 11 |
 | blargg sprite_overflow_tests | 3 / 5 |
 | blargg apu_test | 5 / 8 |
 | blargg mmc3_test_2 | 4 / 6 (6 tests the other MMC3 revision) |
 | blargg ppu_tests 2005 | 4 / 5 |
 
 The failures are timing within a single CPU instruction (interrupt
-latency, sprite 0 hit and NMI timing to the dot, $4017 write delay,
+latency, NMI timing to the dot, the $4017 write delay,
 dummy reads) and the hardware's sprite-overflow evaluation bug. Games
 rarely depend on these.
 

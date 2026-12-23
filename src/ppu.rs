@@ -133,6 +133,9 @@ pub struct Ppu {
     pub nmi_delay: bool,
     /// $2002 was read just before vblank: skip setting it this frame.
     vbl_suppress: bool,
+    /// Sprite 0 hit found by the line renderer (which runs at dot 0), as
+    /// (scanline, dot): the flag becomes visible once the PPU is past it.
+    hit_at: Option<(i16, u16)>,
     pub frame_pending: bool,
     pub last_a12: bool,
     /// Derived from `oam` and the sprite size; not saved. Writes to `oam`
@@ -161,6 +164,7 @@ impl Ppu {
             nmi_pending: false,
             nmi_delay: false,
             vbl_suppress: false,
+            hit_at: None,
             frame_pending: false,
             last_a12: false,
             sprite_lines: SpriteLines::new(),
@@ -175,7 +179,18 @@ impl Ppu {
     fn rendering_enabled(&self) -> bool { self.ppumask & 0x18 != 0 }
     fn increment(&self) -> u16 { if self.ppuctrl & 0x04 != 0 { 32 } else { 1 } }
 
+    /// Set the sprite 0 hit flag if the PPU has reached the hit's dot.
+    fn resolve_hit(&mut self) {
+        if let Some((line, dot)) = self.hit_at
+            && (self.scanline > line || (self.scanline == line && self.dot > dot))
+        {
+            self.status |= 0x40;
+            self.hit_at = None;
+        }
+    }
+
     pub fn read_status(&mut self) -> u8 {
+        self.resolve_hit();
         if self.scanline == 241 {
             match self.dot {
                 // One clock before vblank: reads clear, and this frame's
@@ -506,8 +521,12 @@ impl Ppu {
         // Sprite 0 hit: opaque sprite 0 pixel over opaque background pixel.
         if any_sprite0 && bg_enabled {
             let first = if !sprite_left || !bg_left { 8 } else { 0 };
-            if (first..WIDTH - 1).any(|x| sprite_line[x] & SPRITE0 != 0 && bg_line[x] != 0) {
-                self.status |= 0x40;
+            if self.status & 0x40 == 0
+                && self.hit_at.is_none()
+                && let Some(x) = (first..WIDTH - 1).find(|&x| sprite_line[x] & SPRITE0 != 0 && bg_line[x] != 0)
+            {
+                // Pixel x comes out at dot x + 1; the flag is set then.
+                self.hit_at = Some((y as i16, x as u16 + 1));
             }
         }
 
@@ -631,6 +650,7 @@ impl Ppu {
                     }
                 } else if self.scanline == 261 {
                     self.status &= !0xe0;
+                    self.hit_at = None;
                 }
             }
 
@@ -716,9 +736,13 @@ impl Ppu {
         w.bool(self.nmi_pending);
         w.bool(self.frame_pending);
         w.bool(self.last_a12);
+        let (line, dot) = self.hit_at.unwrap_or((-1, 0));
+        w.u16(line as u16);
+        w.u16(dot);
     }
 
-    pub fn load(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
+    /// Load a state; `v3` is false for format 2, which had no pending hit.
+    pub fn load(&mut self, r: &mut crate::state::Reader, v3: bool) -> Result<(), String> {
         self.ciram = r.bytes(4096)?.to_vec();
         self.palette.copy_from_slice(r.bytes(32)?);
         self.oam.copy_from_slice(r.bytes(256)?);
@@ -738,6 +762,14 @@ impl Ppu {
         self.nmi_pending = r.bool()?;
         self.frame_pending = r.bool()?;
         self.last_a12 = r.bool()?;
+        self.hit_at = None;
+        if v3 {
+            let line = r.u16()? as i16;
+            let dot = r.u16()?;
+            if line >= 0 {
+                self.hit_at = Some((line, dot));
+            }
+        }
         Ok(())
     }
 }

@@ -27,8 +27,10 @@
   $4017 write with bit 7 clocks at once, and the output goes through the
   console's filters (it used to sit on a large DC offset and clip).
 - PPU: register accesses see the PPU at their own cycle; the $2002/vblank
-  race; NMI enable edge and delay; the odd-frame short line; sprite
-  overflow with background-only rendering and for sprites at Y=239.
+  race; NMI enable edge and delay; the odd-frame short line; sprite 0 hit
+  becomes visible at its own dot rather than at the start of the line
+  (steadier status-bar splits); sprite overflow with background-only
+  rendering and for sprites at Y=239.
 - The front end now keeps games' battery-backed saves (`saves/<rom>.sav`).
   They used to be lost on exit.
 - The Controls screen no longer closes the window.
