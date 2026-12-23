@@ -4,7 +4,7 @@ A Nintendo Entertainment System emulator written from scratch in Rust. One
 crate, one binary, a software renderer, its own UI toolkit, and no runtime
 dependency on another emulator.
 
-- **Fast**: about 2,300 frames per second headless on one core (Super Mario
+- **Fast**: about 2,500 frames per second headless on one core (Super Mario
   Bros. 3 with sound), so even the heaviest picture filter leaves plenty of
   headroom at 60.
 - **Picture filters**: sharp pixels, Scale2x, xBR, AMD FidelityFX FSR 1, a

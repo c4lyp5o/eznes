@@ -519,6 +519,7 @@ impl Ppu {
         const SPRITE0: u8 = 0x80;
         let mut sprite_line = [0u8; WIDTH];
         let mut any_sprite0 = false;
+        let mut any_sprite = false;
 
         for &(index, sprite_y, tile, attr, x_pos) in &sprites[..sprite_count] {
             let row = y.wrapping_sub(sprite_y as usize) & (sprite_size - 1);
@@ -557,6 +558,7 @@ impl Ppu {
                 }
                 sprite_line[screen_x] = flags | color;
                 any_sprite0 |= index == 0;
+                any_sprite = true;
             }
         }
 
@@ -578,10 +580,15 @@ impl Ppu {
 
         // `bg_line` is 0 wherever the background is not shown, and
         // `sprite_line` only holds pixels that pass the left-column rule.
-        for ((out, &bg), &sp) in row.iter_mut().zip(&bg_line).zip(&sprite_line) {
-            let use_sprite = sp != 0 && (bg == 0 || sp & BEHIND == 0);
-            *out = lut[(if use_sprite { sp & 0x1f } else { bg }) as usize];
+        if any_sprite {
+            // Palette index per pixel; bitwise, not short-circuit, so this
+            // vectorises.
+            for (bg, &sp) in bg_line.iter_mut().zip(&sprite_line) {
+                let use_sprite = (sp != 0) & ((*bg == 0) | (sp & BEHIND == 0));
+                *bg = if use_sprite { sp & 0x1f } else { *bg };
+            }
         }
+        lookup32(&lut, &bg_line, row);
     }
 
     fn set_a12(&mut self, chr: &mut impl ChrBus, high: bool) {
@@ -840,6 +847,46 @@ impl Ppu {
 }
 
 
+/// `dst[i] = lut[src[i] & 31]` for a scanline.
+fn lookup32(lut: &[u8; 32], src: &[u8; WIDTH], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: SSSE3 is present, checked just above.
+        unsafe { lookup32_ssse3(lut, src, dst) };
+        return;
+    }
+    for (out, &v) in dst.iter_mut().zip(src) {
+        *out = lut[v as usize & 31];
+    }
+}
+
+/// [`lookup32`] sixteen pixels at a time: `pshufb` into each half of the
+/// table, then pick by bit 4 of the index.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+fn lookup32_ssse3(lut: &[u8; 32], src: &[u8; WIDTH], dst: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let dst: &mut [u8; WIDTH] = dst.try_into().expect("a scanline");
+    // SAFETY: every load and store is 16 bytes inside a 16-byte chunk of
+    // `lut`, `src` or `dst`; unaligned access is allowed.
+    unsafe {
+        let low_half = _mm_loadu_si128(lut.as_ptr() as *const __m128i);
+        let high_half = _mm_loadu_si128(lut.as_ptr().add(16) as *const __m128i);
+        let nibble = _mm_set1_epi8(15);
+        let bit4 = _mm_set1_epi8(16);
+        for (s, d) in src.as_chunks::<16>().0.iter().zip(dst.as_chunks_mut::<16>().0) {
+            let v = _mm_loadu_si128(s.as_ptr() as *const __m128i);
+            let i = _mm_and_si128(v, nibble);
+            let high = _mm_cmpeq_epi8(_mm_and_si128(v, bit4), bit4);
+            let out = _mm_or_si128(
+                _mm_andnot_si128(high, _mm_shuffle_epi8(low_half, i)),
+                _mm_and_si128(high, _mm_shuffle_epi8(high_half, i)),
+            );
+            _mm_storeu_si128(d.as_mut_ptr() as *mut __m128i, out);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,6 +896,15 @@ mod tests {
     impl ChrBus for FakeChr {
         fn read_chr(&mut self, addr: u16) -> u8 { self.0[(addr as usize) & 0x1fff] }
         fn write_chr(&mut self, addr: u16, value: u8) { self.0[(addr as usize) & 0x1fff] = value; }
+    }
+
+    #[test]
+    fn scanline_lookup_matches_the_table() {
+        let lut: [u8; 32] = std::array::from_fn(|i| (i as u8 * 7 + 3) & 0x3f);
+        let src: [u8; WIDTH] = std::array::from_fn(|i| (i * 5 % 32) as u8);
+        let mut dst = [0u8; WIDTH];
+        lookup32(&lut, &src, &mut dst);
+        assert!(dst.iter().zip(&src).all(|(&d, &s)| d == lut[s as usize]));
     }
 
     #[test]

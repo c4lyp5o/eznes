@@ -72,10 +72,11 @@
 
 ### Faster
 
-- About 5x faster overall than 0.1 (SMB3: 435 to about 2,300 frames per
-  second headless, with sound): bank tables, an event-driven PPU, a
-  per-line renderer, a lazy APU with an exact integer sample clock, and
-  fewer copies per frame.
+- About 5.5x faster overall than 0.1 (SMB3: 435 to about 2,500 frames
+  per second headless, with sound): bank tables, an event-driven PPU, a
+  per-line renderer with a SIMD palette lookup (SSSE3, when the CPU has
+  it), a lazy APU with an exact integer sample clock, and fewer copies
+  per frame.
 
 ### Compatibility
 
