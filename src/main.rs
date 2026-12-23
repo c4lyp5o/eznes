@@ -48,12 +48,12 @@ fn run() -> Result<(), String> {
     if options.window {
         eznes::present::run_window(&mut machine, options.frames, options.scale)?;
     } else {
-        let mut last = None;
         for _ in 0..options.frames {
-            last = Some(machine.run_frame());
+            machine.step_frame();
         }
-        if let Some(frame) = last
+        if options.frames > 0
             && let Some(path) = &options.dump {
+                let frame = eznes::frame::Frame { rgb: machine.frame_rgb.clone(), number: machine.ppu.frame };
                 frame.write_png(path)?;
             }
     }
@@ -71,7 +71,7 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
     if let Some(path) = &options.save_ram {
-        machine.cart.borrow().save_battery(path)?;
+        machine.cart.save_battery(path)?;
     }
     if !options.quiet {
         println!(

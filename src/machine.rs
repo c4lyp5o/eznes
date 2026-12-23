@@ -9,8 +9,6 @@ use crate::cartridge::Cartridge;
 use crate::cpu::{Bus, Cpu};
 use crate::frame::{Frame, HEIGHT, WIDTH};
 use crate::ppu::{Mirroring, Ppu};
-use std::cell::RefCell;
-use std::rc::Rc;
 
 /// Controller bits, in the order the NES shifts them out (bit 0 first).
 pub mod button {
@@ -28,7 +26,7 @@ pub struct Machine {
     pub cpu: Cpu,
     pub ppu: Ppu,
     pub apu: Apu,
-    pub cart: Rc<RefCell<Cartridge>>,
+    pub cart: Cartridge,
     pub ram: [u8; 2048],
     pub controllers: [u8; 2],
     pub controller_shift: [u8; 2],
@@ -45,7 +43,6 @@ pub struct Machine {
 impl Machine {
     pub fn new(cart: Cartridge) -> Self {
         let mirroring = cart.mirroring;
-        let cart = Rc::new(RefCell::new(cart));
         let mut machine = Self {
             cpu: Cpu::new(),
             ppu: Ppu::new(),
@@ -83,12 +80,25 @@ impl Machine {
         self.dma_page = None;
         self.dma_offset = 0;
         self.dma_wait = false;
-        self.mirroring = self.cart.borrow().mirroring;
+        self.mirroring = self.cart.mirroring;
         self.frame_rgb.fill(0);
         self.frames_run = 0;
     }
 
+    /// RAM and PRG ROM (nearly every access) inline; the rest out of line.
+    #[inline(always)]
     fn cpu_read_byte(&mut self, addr: u16) -> u8 {
+        if addr < 0x2000 {
+            self.ram[(addr as usize) & 0x07ff]
+        } else if addr >= 0x8000 {
+            self.cart.read_prg(addr)
+        } else {
+            self.cpu_read_io(addr)
+        }
+    }
+
+    #[inline(never)]
+    fn cpu_read_io(&mut self, addr: u16) -> u8 {
         match addr {
             0x0000..=0x1fff => self.ram[(addr as usize) & 0x07ff],
             0x2000..=0x3fff => self.ppu_read_register(addr & 7),
@@ -100,12 +110,22 @@ impl Machine {
             },
             0x4018..=0x401f => 0,
             0x4020..=0x5fff => 0,
-            0x6000..=0x7fff => self.cart.borrow().read_prg_ram(addr),
-            0x8000..=0xffff => self.cart.borrow().read_prg(addr),
+            0x6000..=0x7fff => self.cart.read_prg_ram(addr),
+            0x8000..=0xffff => self.cart.read_prg(addr),
         }
     }
 
+    #[inline(always)]
     fn cpu_write_byte(&mut self, addr: u16, value: u8) {
+        if addr < 0x2000 {
+            self.ram[(addr as usize) & 0x07ff] = value;
+        } else {
+            self.cpu_write_io(addr, value);
+        }
+    }
+
+    #[inline(never)]
+    fn cpu_write_io(&mut self, addr: u16, value: u8) {
         match addr {
             0x0000..=0x1fff => self.ram[(addr as usize) & 0x07ff] = value,
             0x2000..=0x3fff => self.ppu_write_register(addr & 7, value),
@@ -124,8 +144,8 @@ impl Machine {
             }
             0x4018..=0x401f => {}
             0x4020..=0xffff => {
-                self.cart.borrow_mut().write_prg(addr, value);
-                self.mirroring = self.cart.borrow().mirroring;
+                self.cart.write_prg(addr, value);
+                self.mirroring = self.cart.mirroring;
             }
         }
     }
@@ -168,32 +188,38 @@ impl Machine {
         }
     }
 
-    fn service_ppu(&mut self, dots: u32) {
+    /// Advance the PPU and APU by `dots` and update `cpu`'s interrupt lines.
+    #[inline(always)]
+    fn service_ppu(&mut self, cpu: &mut Cpu, dots: u32) {
         self.ppu.tick(dots, &mut self.cart, self.mirroring, &mut self.frame_rgb);
         if self.ppu.nmi_pending {
             self.ppu.nmi_pending = false;
-            self.cpu.set_nmi();
+            cpu.set_nmi();
         }
         self.apu.clock(dots as u64 / 3);
-        let irq = self.apu.irq_pending() || self.cart.borrow().irq_pending();
-        self.cpu.set_irq(irq);
+        let irq = self.apu.irq_pending() || self.cart.irq_pending();
+        cpu.set_irq(irq);
     }
 
     pub fn step_instruction(&mut self) {
-        if self.dma_wait {
-            self.run_oam_dma();
-        }
-        let cycles = {
-            let mut cpu = std::mem::take(&mut self.cpu);
-            let mut bus = MachineBus { machine: self };
-            let cycles = cpu.step(&mut bus);
-            self.cpu = cpu;
-            cycles
-        } as u32;
-        self.service_ppu(cycles * 3);
+        let mut cpu = self.cpu.clone();
+        self.step_cpu(&mut cpu);
+        self.cpu = cpu;
     }
 
-    fn run_oam_dma(&mut self) {
+    /// One instruction on a CPU held outside `self`, so that the bus can
+    /// borrow the machine mutably. Nothing on the bus reads `self.cpu`.
+    #[inline(always)]
+    fn step_cpu(&mut self, cpu: &mut Cpu) {
+        if self.dma_wait {
+            self.run_oam_dma(cpu);
+        }
+        let cycles = cpu.step(&mut MachineBus { machine: self }) as u32;
+        self.service_ppu(cpu, cycles * 3);
+    }
+
+    #[inline(never)]
+    fn run_oam_dma(&mut self, cpu: &mut Cpu) {
         let page = self.dma_page.take().unwrap_or(0);
         self.dma_wait = false;
         let mut data = [0u8; 256];
@@ -203,18 +229,27 @@ impl Machine {
         self.ppu.write_oam_dma(&data);
         // Each byte is one OAM DMA cycle, plus one halt/alignment cycle; the
         // exact CPU stall ranges from 513 to 514 cycles. Use the common 513.
-        self.service_ppu(513 * 3);
+        self.service_ppu(cpu, 513 * 3);
     }
 
-    /// Run until the PPU has completed at least one frame.
-    pub fn run_frame(&mut self) -> Frame {
+    /// Run until the PPU has completed at least one frame. The picture is
+    /// left in `frame_rgb`; nothing is copied.
+    pub fn step_frame(&mut self) {
         let start_frame = self.ppu.frame;
         let mut guard = 0u64;
+        let mut cpu = self.cpu.clone();
         while self.ppu.frame == start_frame && guard < 2_000_000 {
-            self.step_instruction();
+            self.step_cpu(&mut cpu);
             guard += 1;
         }
+        self.cpu = cpu;
         self.frames_run += 1;
+    }
+
+    /// Run until the PPU has completed at least one frame and return a copy
+    /// of it.
+    pub fn run_frame(&mut self) -> Frame {
+        self.step_frame();
         Frame {
             rgb: self.frame_rgb.clone(),
             number: self.ppu.frame,
@@ -233,7 +268,7 @@ impl Machine {
     pub fn save(&self) -> Vec<u8> {
         let mut w = crate::state::Writer::new();
         w.bytes(Self::STATE_MAGIC);
-        w.u64(self.cart.borrow().rom_id);
+        w.u64(self.cart.rom_id);
         self.cpu.save(&mut w);
         self.ppu.save(&mut w);
         self.apu.save(&mut w);
@@ -247,7 +282,7 @@ impl Machine {
         w.bool(self.dma_wait);
         w.u8(self.mirroring as u8);
         w.u64(self.sample_clock.to_bits());
-        self.cart.borrow().save(&mut w);
+        self.cart.save(&mut w);
         w.bytes(&self.frame_rgb);
         w.bytes
     }
@@ -258,7 +293,7 @@ impl Machine {
             return Err("not an eznes save state for this version (bad magic)".into());
         }
         let rom_id = r.u64()?;
-        let ours = self.cart.borrow().rom_id;
+        let ours = self.cart.rom_id;
         if rom_id != ours {
             return Err("state belongs to a different ROM".into());
         }
@@ -283,7 +318,7 @@ impl Machine {
             other => return Err(format!("state: bad mirroring {other}")),
         };
         self.sample_clock = f64::from_bits(r.u64()?);
-        self.cart.borrow_mut().load(&mut r)?;
+        self.cart.load(&mut r)?;
         self.frame_rgb.copy_from_slice(r.bytes(WIDTH * HEIGHT * 3)?);
         r.finish()
     }
@@ -295,10 +330,12 @@ struct MachineBus<'a> {
 }
 
 impl Bus for MachineBus<'_> {
+    #[inline(always)]
     fn read(&mut self, addr: u16) -> u8 {
         self.machine.cpu_read_byte(addr)
     }
 
+    #[inline(always)]
     fn write(&mut self, addr: u16, value: u8) {
         self.machine.cpu_write_byte(addr, value);
     }

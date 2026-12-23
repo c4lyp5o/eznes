@@ -48,6 +48,12 @@ pub struct Cartridge {
     mmc3_irq_enable: bool,
     mmc3_a12_high: bool,
     irq: bool,
+    /// Resolved bank layout: byte offset into `prg_rom` of each 8 KiB CPU
+    /// window at $8000/$A000/$C000/$E000, and into `chr_rom` of each 1 KiB
+    /// PPU window. Rebuilt whenever a mapper register changes, so reads are a
+    /// table lookup instead of a per-access mapper decode.
+    prg_map: [usize; 4],
+    chr_map: [usize; 8],
     /// FNV-1a of PRG + CHR ROM: lets a save state refuse a foreign ROM.
     pub rom_id: u64,
 }
@@ -126,10 +132,13 @@ impl Cartridge {
             mmc3_irq_enable: false,
             mmc3_a12_high: false,
             irq: false,
+            prg_map: [0; 4],
+            chr_map: [0; 8],
             rom_id: 0,
         };
         cart.rom_id = cart.compute_rom_id();
         cart.apply_mapper_defaults();
+        cart.update_maps();
         Ok(cart)
     }
 
@@ -170,8 +179,27 @@ impl Cartridge {
         if len == 0 { 0 } else { index % len }
     }
 
+    #[inline]
     pub fn read_prg(&self, addr: u16) -> u8 {
-        let offset = (addr as usize).saturating_sub(0x8000);
+        if addr < 0x8000 {
+            return self.prg_rom[self.prg_index(0)];
+        }
+        let offset = addr as usize & 0x7fff;
+        self.prg_rom[self.prg_map[offset >> 13] + (offset & (PRG_8K - 1))]
+    }
+
+    /// Rebuild the bank tables from the mapper registers.
+    fn update_maps(&mut self) {
+        for slot in 0..4 {
+            self.prg_map[slot] = self.prg_index(slot * PRG_8K);
+        }
+        for slot in 0..8 {
+            self.chr_map[slot] = self.chr_index(slot * 0x400);
+        }
+    }
+
+    /// Mapper decode of a PRG offset from $8000 (already wrapped to the ROM).
+    fn prg_index(&self, offset: usize) -> usize {
         let index = match self.mapper {
             0 => {
                 if self.prg_len() == PRG_16K {
@@ -200,7 +228,7 @@ impl Cartridge {
             4 => self.mmc3_prg_index(offset),
             _ => offset,
         };
-        self.prg_rom.get(Self::wrap_index(index, self.prg_len())).copied().unwrap_or(0)
+        Self::wrap_index(index, self.prg_len())
     }
 
     fn mmc1_prg_index(&self, offset: usize) -> usize {
@@ -213,7 +241,7 @@ impl Cartridge {
             }
             2 => {
                 if offset < PRG_16K {
-                    0
+                    offset
                 } else {
                     Self::wrap_index(self.mmc1_prg as usize, bank_count) * PRG_16K
                         + (offset - PRG_16K)
@@ -255,13 +283,16 @@ impl Cartridge {
                     self.prg_ram[index] = value;
                 }
             }
-            0x8000..=0xffff => match self.mapper {
-                1 => self.mmc1_write(addr, value),
-                2 => self.uxrom_prg_bank = value,
-                3 => self.cnrom_chr_bank = value,
-                4 => self.mmc3_write(addr, value),
-                _ => {}
-            },
+            0x8000..=0xffff => {
+                match self.mapper {
+                    1 => self.mmc1_write(addr, value),
+                    2 => self.uxrom_prg_bank = value,
+                    3 => self.cnrom_chr_bank = value,
+                    4 => self.mmc3_write(addr, value),
+                    _ => return,
+                }
+                self.update_maps();
+            }
             _ => {}
         }
     }
@@ -339,8 +370,14 @@ impl Cartridge {
         }
     }
 
-    pub fn read_chr(&mut self, addr: u16) -> u8 {
+    #[inline]
+    pub fn read_chr(&self, addr: u16) -> u8 {
         let offset = addr as usize & 0x1fff;
+        self.chr_rom[self.chr_map[offset >> 10] + (offset & 0x3ff)]
+    }
+
+    /// Mapper decode of a CHR offset (already wrapped to CHR storage).
+    fn chr_index(&self, offset: usize) -> usize {
         let index = match self.mapper {
             0 | 3 if self.mapper == 0 => offset,
             1 => self.mmc1_chr_index(offset),
@@ -349,7 +386,7 @@ impl Cartridge {
             4 => self.mmc3_chr_index(offset),
             _ => offset,
         };
-        self.chr_rom.get(Self::wrap_index(index, self.chr_len())).copied().unwrap_or(0)
+        Self::wrap_index(index, self.chr_len())
     }
 
     fn mmc1_chr_index(&self, offset: usize) -> usize {
@@ -405,8 +442,14 @@ impl Cartridge {
         }
     }
 
+    #[inline]
     pub fn clock_a12(&mut self, high: bool) {
         if self.mapper != 4 {
+            return;
+        }
+        // Fast path: no pending reload and no rising edge only tracks the line.
+        if !self.mmc3_irq_reload && !(high && !self.mmc3_a12_high) {
+            self.mmc3_a12_high = high;
             return;
         }
         if self.mmc3_irq_reload {
@@ -533,7 +576,25 @@ impl Cartridge {
         self.mmc3_irq_enable = r.bool()?;
         self.mmc3_a12_high = r.bool()?;
         self.irq = r.bool()?;
+        self.update_maps();
         Ok(())
+    }
+}
+
+impl ChrBus for Cartridge {
+    #[inline]
+    fn read_chr(&mut self, addr: u16) -> u8 {
+        Cartridge::read_chr(self, addr)
+    }
+
+    #[inline]
+    fn write_chr(&mut self, addr: u16, value: u8) {
+        Cartridge::write_chr(self, addr, value);
+    }
+
+    #[inline]
+    fn clock_a12(&mut self, high: bool) {
+        Cartridge::clock_a12(self, high);
     }
 }
 
@@ -566,6 +627,48 @@ mod tests {
             *byte = (i / PRG_16K) as u8;
         }
         bytes
+    }
+
+    #[test]
+    fn bank_tables_match_the_mapper_decode() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (mapper, prg, chr) in [(0, 1, 1), (0, 2, 1), (1, 8, 4), (1, 16, 0), (2, 8, 0), (3, 2, 4), (4, 16, 16), (4, 8, 1)] {
+            let mut cart = Cartridge::from_ines(&image(mapper, prg, chr)).unwrap();
+            for _ in 0..500 {
+                let r = rand();
+                cart.write_prg(0x8000 | (r as u16 & 0x7fff), (r >> 16) as u8);
+                for addr in (0x8000..=0xffffu32).step_by(0x3ff) {
+                    let offset = addr as usize - 0x8000;
+                    assert_eq!(cart.read_prg(addr as u16), cart.prg_rom[cart.prg_index(offset)], "mapper {mapper} prg {addr:#x}");
+                }
+                for addr in (0..0x2000u16).step_by(0x7f) {
+                    assert_eq!(cart.read_chr(addr), cart.chr_rom[cart.chr_index(addr as usize)], "mapper {mapper} chr {addr:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mmc1_prg_mode_2_fixes_the_first_bank_at_8000() {
+        let mut cart = Cartridge::from_ines(&image(1, 4, 1)).unwrap();
+        // Control = 0b01000 (PRG mode 2), then PRG bank 2.
+        for bit in [0, 0, 0, 1, 0] {
+            cart.write_prg(0x8000, bit);
+        }
+        for bit in [0, 1, 0, 0, 0] {
+            cart.write_prg(0xe000, bit);
+        }
+        // Each byte of bank 0 must be addressable, not just its first.
+        cart.prg_rom[0x1234] = 0x77;
+        assert_eq!(cart.read_prg(0x9234), 0x77);
+        assert_eq!(cart.read_prg(0xbfff), 0);
+        assert_eq!(cart.read_prg(0xc000), 2);
     }
 
     #[test]

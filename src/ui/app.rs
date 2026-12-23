@@ -341,10 +341,11 @@ impl App {
         let limit = if self.cfg.cap { 1 } else { 8 };
         let mut ran = 0;
         while ran < limit && (ran == 0 || started.elapsed() < budget) {
-            let frame = m.run_frame();
-            self.frame = Framebuffer::from_rgb8(&frame.rgb, NES_W, NES_H);
+            m.step_frame();
             ran += 1;
         }
+        // Only the last frame of the slice is shown.
+        self.frame = Framebuffer::from_rgb8(&m.frame_rgb, NES_W, NES_H);
         if let Some(sound) = &self.sound {
             let samples = m.drain_samples();
             if !samples.is_empty() {
