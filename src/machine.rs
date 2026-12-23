@@ -178,7 +178,7 @@ impl Machine {
             3 => self.ppu.write_oam_addr(value),
             4 => self.ppu.write_oam(value),
             5 => self.ppu.write_scroll(value),
-            6 => self.ppu.write_addr(value),
+            6 => self.ppu.write_addr(value, &mut self.cart),
             7 => self.ppu.write_data(value, &mut self.cart, self.mirroring),
             _ => {}
         }

@@ -213,7 +213,9 @@ impl Ppu {
         }
     }
 
-    pub fn write_addr(&mut self, value: u8) {
+    /// $2006. The completed address goes out on the PPU bus, so a mapper
+    /// watching A12 (MMC3) sees it.
+    pub fn write_addr(&mut self, value: u8, chr: &mut impl ChrBus) {
         if !self.w {
             self.t = (self.t & 0x00ff) | (((value as u16) & 0x3f) << 8);
             self.w = true;
@@ -221,6 +223,7 @@ impl Ppu {
             self.t = (self.t & 0xff00) | value as u16;
             self.v = self.t;
             self.w = false;
+            self.set_a12(chr, self.v & 0x1000 != 0);
         }
     }
 
@@ -289,6 +292,7 @@ impl Ppu {
             buffered
         };
         self.v = self.v.wrapping_add(self.increment()) & 0x7fff;
+        self.set_a12(chr, self.v & 0x1000 != 0);
         result
     }
 
@@ -296,6 +300,7 @@ impl Ppu {
         let addr = self.v & 0x3fff;
         self.write_vram(addr, value, chr, mirroring);
         self.v = self.v.wrapping_add(self.increment()) & 0x7fff;
+        self.set_a12(chr, self.v & 0x1000 != 0);
     }
 
     fn increment_y(&mut self) {
