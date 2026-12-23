@@ -851,7 +851,9 @@ mod tests {
     #[test]
     fn mmc3_maps_chr_banks_in_two_halves() {
         let mut cart = Cartridge::from_ines(&image(4, 2, 8)).unwrap();
-        for row in 0..8 * CHR_8K { cart.chr_rom[row] = (row / 0x400) as u8; }
+        for (i, b) in cart.chr_rom.iter_mut().enumerate().take(8 * CHR_8K) {
+            *b = (i / 0x400) as u8;
+        }
         // SELECT=0, then write R0=2 (2 KiB at $0000 -> banks 2,3).
         cart.write_prg(0x8000, 0);
         cart.write_prg(0x8001, 2);
