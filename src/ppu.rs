@@ -66,26 +66,36 @@ const SPREAD: [u64; 256] = {
 /// eight in-range sprite indices of each visible line and whether a ninth was
 /// found. Rebuilt only after OAM or the sprite height changes, instead of
 /// scanning all 64 sprites on every line.
+/// Sprites per line, by the line they are drawn on (Y + 1). Line 240 is
+/// never drawn but is evaluated (during line 239), which can set overflow.
+const EVAL_LINES: usize = 241;
+
 #[derive(Clone, Debug)]
 struct SpriteLines {
     valid: bool,
     height: usize,
-    count: [u8; 240],
-    overflow: [bool; 240],
-    index: [[u8; 8]; 240],
+    count: [u8; EVAL_LINES],
+    overflow: [bool; EVAL_LINES],
+    index: [[u8; 8]; EVAL_LINES],
 }
 
 impl SpriteLines {
     fn new() -> Box<Self> {
-        Box::new(Self { valid: false, height: 0, count: [0; 240], overflow: [false; 240], index: [[0; 8]; 240] })
+        Box::new(Self {
+            valid: false,
+            height: 0,
+            count: [0; EVAL_LINES],
+            overflow: [false; EVAL_LINES],
+            index: [[0; 8]; EVAL_LINES],
+        })
     }
 
     fn rebuild(&mut self, oam: &[u8; 256], height: usize) {
-        self.count = [0; 240];
-        self.overflow = [false; 240];
+        self.count = [0; EVAL_LINES];
+        self.overflow = [false; EVAL_LINES];
         for i in 0..64 {
             let top = oam[i * 4] as usize + 1;
-            for line in top..(top + height).min(240) {
+            for line in top..(top + height).min(EVAL_LINES) {
                 let n = self.count[line] as usize;
                 if n == 8 {
                     self.overflow[line] = true;
@@ -424,7 +434,9 @@ impl Ppu {
         // Evaluate up to eight sprites on this scanline.
         let mut sprites: [(usize, u8, u8, u8, u8); 8] = [(0, 0, 0, 0, 0); 8];
         let mut sprite_count = 0usize;
-        if sprite_enabled {
+        // Evaluation (and the overflow flag) runs whenever rendering is on,
+        // even with only the background shown.
+        if sprite_enabled || bg_enabled {
             if !self.sprite_lines.valid || self.sprite_lines.height != sprite_size {
                 self.sprite_lines.rebuild(&self.oam, sprite_size);
             }
@@ -437,6 +449,9 @@ impl Ppu {
             }
             if lines.overflow[y] {
                 self.status |= 0x20;
+            }
+            if !sprite_enabled {
+                sprite_count = 0;
             }
         }
 
@@ -595,6 +610,15 @@ impl Ppu {
         while remaining > 0 {
             if self.scanline < 240 && self.dot == 0 {
                 self.render_scanline(self.scanline as usize, chr, mirroring, rgb);
+            } else if self.scanline == 240 && self.dot == 0 && self.rendering_enabled() {
+                // Line 240 is evaluated (during 239) though never drawn.
+                let size = if self.ppuctrl & 0x20 != 0 { 16 } else { 8 };
+                if !self.sprite_lines.valid || self.sprite_lines.height != size {
+                    self.sprite_lines.rebuild(&self.oam, size);
+                }
+                if self.sprite_lines.overflow[240] {
+                    self.status |= 0x20;
+                }
             }
 
             if self.dot == 1 {
