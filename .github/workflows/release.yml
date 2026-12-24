@@ -7,6 +7,11 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Name the files for this tag (for example v1.0.0); empty names them "dev"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -44,9 +49,11 @@ jobs:
       - run: cargo build --release --features window --target ${{ matrix.target }}
       - name: Package
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           tag="${GITHUB_REF_NAME}"
-          [[ "$GITHUB_REF" == refs/tags/* ]] || tag="dev"
+          [[ "$GITHUB_REF" == refs/tags/* ]] || tag="${INPUT_TAG:-dev}"
           name="eznes-${tag}-${{ matrix.name }}"
           mkdir "$name"
           bin="target/${{ matrix.target }}/release/eznes"
@@ -63,9 +70,10 @@ jobs:
           path: eznes-*.${{ matrix.archive }}
 
   # Both Macs in one job: GitHub's Mac runners are scarce, so a release
-  # waits for one of them, not two.
+  # waits for one of them, not two. The Intel pool has had runners free when
+  # the Arm pool had none; Apple's toolchain builds Arm from Intel.
   macos:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -73,9 +81,11 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - run: cargo test --release --features window
       - name: Build and package
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           tag="${GITHUB_REF_NAME}"
-          [[ "$GITHUB_REF" == refs/tags/* ]] || tag="dev"
+          [[ "$GITHUB_REF" == refs/tags/* ]] || tag="${INPUT_TAG:-dev}"
           for pair in aarch64-apple-darwin:arm64 x86_64-apple-darwin:x86_64; do
             target="${pair%%:*}"
             name="eznes-${tag}-macos-${pair##*:}"
@@ -125,9 +135,11 @@ jobs:
         working-directory: android
         run: gradle assembleRelease --console=plain
       - name: Package
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           tag="${GITHUB_REF_NAME}"
-          [[ "$GITHUB_REF" == refs/tags/* ]] || tag="dev"
+          [[ "$GITHUB_REF" == refs/tags/* ]] || tag="${INPUT_TAG:-dev}"
           mkdir dist
           cp android/app/build/outputs/apk/release/app-release.apk "dist/eznes-${tag}-android.apk"
       - uses: actions/upload-artifact@v4
