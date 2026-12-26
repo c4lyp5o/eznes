@@ -25,8 +25,9 @@ bring the games: eznes does not come with any.
 
 ### What you need
 
-- A computer with Windows 10 or 11, Linux, or macOS 11 or newer; or an
-  Android phone with Android 8.0 or newer.
+- A computer with Windows 10 or 11, Linux from 2022 or newer (such as Ubuntu
+  22.04 or Debian 12; on arm64 from 2024, such as Ubuntu 24.04), or macOS 11 or
+  newer; or an Android phone with Android 8.0 or newer.
 - A game: a ROM file (`.nes`, or a `.zip` with a `.nes` inside) of a game you
   own.
 
